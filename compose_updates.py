@@ -14,21 +14,21 @@ To stay on a version line, add a constraint to the service in the compose file:
 
 A label `update-checker.constraint: "1.x"` works too, if you prefer labels.
 
-With --security, each image is also scanned for known vulnerabilities with
-Trivy (https://trivy.dev), and the suggested update is scanned too, so you can
-see whether upgrading fixes them.
+Each image is also scanned for known vulnerabilities with Trivy
+(https://trivy.dev), and the suggested update is scanned too, so you can see
+whether upgrading fixes them. --no-security turns this off.
 
 Usage:
     python compose_updates.py [docker-compose.yml ...] [--json] [--all]
-                              [--security [--severity HIGH,CRITICAL]]
+                              [--no-security] [--severity HIGH,CRITICAL]
 
 With no file, it uses a compose file in the current directory, else
 ~/docker-compose.yml.
 
 Exit codes: 0 = everything up to date, 1 = updates available, 2 = errors only,
-3 = known vulnerabilities found (with --security).
-Requires PyYAML (pip install pyyaml), and Trivy for --security. Everything else
-is standard library.
+3 = known vulnerabilities found.
+Requires PyYAML (pip install pyyaml), and Trivy for the security scan (skipped
+with a warning when Trivy is not installed). Everything else is standard library.
 """
 from __future__ import annotations
 
@@ -306,7 +306,7 @@ class Result:
     same_major: str | None = None
     note: str = ""
     constraint: str | None = None
-    vulns: VulnReport | None = None        # current tag, with --security
+    vulns: VulnReport | None = None        # current tag, when scanned
     vulns_after: VulnReport | None = None  # tag suggested in `newest`
     security_note: str = ""
 
@@ -535,22 +535,27 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("files", nargs="*", default=None, help="compose files (default: a compose file in the current directory, else ~/docker-compose.yml)")
     ap.add_argument("--json", action="store_true", help="print results as JSON")
     ap.add_argument("--all", action="store_true", help="also list images that are up to date")
-    ap.add_argument("--security", action="store_true",
-                    help="scan images for known vulnerabilities with Trivy")
+    ap.add_argument("--security", action=argparse.BooleanOptionalAction, default=None,
+                    help="scan images for known vulnerabilities with Trivy (default: on when Trivy is installed)")
     ap.add_argument("--severity", default="HIGH,CRITICAL",
-                    help="severities to report with --security (default: HIGH,CRITICAL)")
+                    help="severities to report from the security scan (default: HIGH,CRITICAL)")
     args = ap.parse_args(argv)
 
     scanner = None
-    if args.security:
+    if args.security is not False:
         severities = [s.strip().upper() for s in args.severity.split(",") if s.strip()]
         bad = [s for s in severities if s not in SEVERITIES]
         if bad or not severities:
             ap.error(f"unknown severity {', '.join(bad) or '(empty)'}; use {','.join(SEVERITIES)}")
         trivy = os.environ.get("TRIVY") or shutil.which("trivy")
-        if not trivy:
-            ap.error("--security needs Trivy: see https://trivy.dev/latest/getting-started/installation/")
-        scanner = Scanner(trivy, severities)
+        install = "see https://trivy.dev/latest/getting-started/installation/"
+        if trivy:
+            scanner = Scanner(trivy, severities)
+        elif args.security:
+            ap.error(f"--security needs Trivy: {install}")
+        else:
+            print(f"warning: Trivy not found, skipping the security scan ({install}, "
+                  "or pass --no-security to hide this warning)", file=sys.stderr)
 
     files = [Path(f) for f in args.files] if args.files else [
         p for p in (*map(Path, DEFAULT_FILES), HOME_DEFAULT.expanduser()) if p.is_file()

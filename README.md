@@ -16,14 +16,14 @@ Requires Python 3.9+ and PyYAML.
 pip install -r requirements.txt
 ```
 
-Security alerts (`--security`) also need [Trivy](https://trivy.dev/latest/getting-started/installation/)
+Security alerts also need [Trivy](https://trivy.dev/latest/getting-started/installation/)
 on your `PATH`, for example `brew install trivy` or `apt install trivy` from
 Aqua's repository. Set `TRIVY=/path/to/trivy` to use another binary.
 
 ## Usage
 
 ```sh
-python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--security] [--severity HIGH,CRITICAL]
+python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--severity HIGH,CRITICAL]
 ```
 
 - With no file, it uses the first of `compose.yaml`, `compose.yml`,
@@ -33,8 +33,9 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--security]
   of images that have updates (or were skipped or failed).
 - `--all` also lists images that are up to date.
 - `--json` prints the results as JSON instead.
-- `--security` scans each image for known vulnerabilities, see below.
-- `--severity` picks the severities reported by `--security`, from
+- Each image is also scanned for known vulnerabilities, see below.
+  `--no-security` turns the scan off.
+- `--severity` picks the severities reported by the scan, from
   `CRITICAL,HIGH,MEDIUM,LOW,UNKNOWN`. The default is `HIGH,CRITICAL`.
 
 `${VAR}` references in image names are resolved from a `.env` file next to
@@ -49,15 +50,17 @@ rate limits.
 | 0 | Everything is up to date |
 | 1 | At least one update is available |
 | 2 | Errors only, no updates found |
-| 3 | Known vulnerabilities found (only with `--security`) |
+| 3 | Known vulnerabilities found |
 
 ## Security alerts
 
-With `--security`, every image is scanned with [Trivy](https://trivy.dev),
+By default, every image is scanned with [Trivy](https://trivy.dev),
 which reads the image layers (from the local Docker daemon when the image is
 there, else from the registry) and matches the OS packages and language
 dependencies inside against its vulnerability database. This works for any
-tag, `latest` included. Images marked `ignore` are not scanned.
+tag, `latest` included. Images marked `ignore` are not scanned. If Trivy is
+not installed, the scan is skipped with a warning; pass `--security` to make
+that an error instead, or `--no-security` to turn the scan off.
 
 When the current tag has findings and a newer tag is available, the newer tag
 is scanned too, so you can tell whether upgrading fixes them:

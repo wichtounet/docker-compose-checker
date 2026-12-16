@@ -16,10 +16,14 @@ Requires Python 3.9+ and PyYAML.
 pip install -r requirements.txt
 ```
 
+Security alerts (`--security`) also need [Trivy](https://trivy.dev/latest/getting-started/installation/)
+on your `PATH`, for example `brew install trivy` or `apt install trivy` from
+Aqua's repository. Set `TRIVY=/path/to/trivy` to use another binary.
+
 ## Usage
 
 ```sh
-python compose_updates.py [docker-compose.yml ...] [--all] [--json]
+python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--security] [--severity HIGH,CRITICAL]
 ```
 
 - With no file, it uses the first of `compose.yaml`, `compose.yml`,
@@ -29,6 +33,9 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json]
   of images that have updates (or were skipped or failed).
 - `--all` also lists images that are up to date.
 - `--json` prints the results as JSON instead.
+- `--security` scans each image for known vulnerabilities, see below.
+- `--severity` picks the severities reported by `--security`, from
+  `CRITICAL,HIGH,MEDIUM,LOW,UNKNOWN`. The default is `HIGH,CRITICAL`.
 
 `${VAR}` references in image names are resolved from a `.env` file next to
 the compose file and from the environment. Credentials from
@@ -42,6 +49,38 @@ rate limits.
 | 0 | Everything is up to date |
 | 1 | At least one update is available |
 | 2 | Errors only, no updates found |
+| 3 | Known vulnerabilities found (only with `--security`) |
+
+## Security alerts
+
+With `--security`, every image is scanned with [Trivy](https://trivy.dev),
+which reads the image layers (from the local Docker daemon when the image is
+there, else from the registry) and matches the OS packages and language
+dependencies inside against its vulnerability database. This works for any
+tag, `latest` included. Images marked `ignore` are not scanned.
+
+When the current tag has findings and a newer tag is available, the newer tag
+is scanned too, so you can tell whether upgrading fixes them:
+
+```
+SERVICE  IMAGE                STATUS  LATEST          LATEST SAME MAJOR  VULNERABILITIES
+redis    redis:7.0.0          update  8.12.2          7.4.12             17 critical, 157 high (125 fixable); 8.12.2: 14H
+nginx    nginx:1.25.0-alpine  update  1.31.11-alpine                     3 critical, 16 high (19 fixable); 1.31.11-alpine: 1H
+
+2 image(s) have known vulnerabilities.
+  redis: 17 critical, 157 high (125 fixable); updating to 8.12.2 leaves 14H [CVE-2019-8457, ...]
+  nginx: 3 critical, 16 high (19 fixable); updating to 1.31.11-alpine leaves 1H [CVE-2023-38545, ...]
+```
+
+Images with the most severe findings are listed first, and images with
+findings are listed even when they are up to date. Counts are unique
+vulnerability ids at their highest severity; "fixable" means a patched package
+version exists. The newer tag scanned is the one in `LATEST`, so it respects
+your version constraints.
+
+The first scan downloads Trivy's vulnerability database (about 80 MB), which
+Trivy then refreshes at most every 12 hours. Trivy's version check and
+telemetry are turned off for these scans.
 
 ## Version constraints
 

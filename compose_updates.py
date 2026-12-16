@@ -369,6 +369,27 @@ def docker_socket() -> str | None:
     return None
 
 
+def trivy_in_container(name: str) -> tuple[list[str], str]:
+    """Run Trivy inside an existing container, e.g. a service of your compose file.
+
+    The container brings its own network, cache and Docker socket, so the
+    checker needs nothing but `docker exec`.
+    """
+    docker = shutil.which("docker")
+    if not docker:
+        raise RuntimeError("Docker is needed to use a Trivy container")
+    proc = subprocess.run([docker, "inspect", "-f", "{{.State.Running}}", name],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"no container named '{name}'")
+    if proc.stdout.strip() != "true":
+        raise RuntimeError(f"container '{name}' is not running")
+    cmd = [docker, "exec"]
+    for key, val in TRIVY_ENV.items():
+        cmd += ["-e", f"{key}={val}"]
+    return cmd + [name, "trivy"], f"Trivy in container {name}"
+
+
 def trivy_command() -> tuple[list[str], str] | None:
     """How to run Trivy: a local install if there is one, else Docker.
 
@@ -571,6 +592,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--all", action="store_true", help="also list images that are up to date")
     ap.add_argument("--security", action=argparse.BooleanOptionalAction, default=None,
                     help="scan images for known vulnerabilities with Trivy (default: on when Trivy is installed)")
+    ap.add_argument("--trivy-container", metavar="NAME", default=os.environ.get("TRIVY_CONTAINER"),
+                    help="run Trivy inside this running container (e.g. a compose service) "
+                         "with docker exec, instead of starting one")
     ap.add_argument("--severity", default="HIGH,CRITICAL",
                     help="severities to report from the security scan (default: HIGH,CRITICAL)")
     args = ap.parse_args(argv)
@@ -581,7 +605,10 @@ def main(argv: list[str] | None = None) -> int:
         bad = [s for s in severities if s not in SEVERITIES]
         if bad or not severities:
             ap.error(f"unknown severity {', '.join(bad) or '(empty)'}; use {','.join(SEVERITIES)}")
-        found = trivy_command()
+        try:
+            found = trivy_in_container(args.trivy_container) if args.trivy_container else trivy_command()
+        except RuntimeError as e:
+            ap.error(str(e))
         install = "install Docker or Trivy (https://trivy.dev/latest/getting-started/installation/)"
         if found:
             scanner = Scanner(found[0], severities)

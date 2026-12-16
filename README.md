@@ -60,8 +60,9 @@ rate limits.
 By default, every image is scanned with [Trivy](https://trivy.dev),
 which reads the image layers (from the local Docker daemon when the image is
 there, else from the registry) and matches the OS packages and language
-dependencies inside against its vulnerability database. This works for any
-tag, `latest` included. Images marked `ignore` are not scanned. If neither
+dependencies inside against its vulnerability database. Images that are
+skipped by the update check (marked `ignore`, or on a tag that is not a version
+such as `latest`) are not scanned either. If neither
 Trivy nor Docker is available, the scan is skipped with a warning; pass `--security` to make
 that an error instead, or `--no-security` to turn the scan off.
 

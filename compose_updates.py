@@ -460,7 +460,7 @@ def with_tag(image_str: str, tag: str) -> str:
 
 def add_security(r: Result, scanner: Scanner) -> None:
     """Scan the current image and, if it has findings and an update exists, the update."""
-    if r.status == "skipped" and r.note == "ignored by constraint":
+    if r.status == "skipped":  # ignored, or not a version tag such as "latest"
         return
     try:
         r.vulns = scanner.scan(r.image)

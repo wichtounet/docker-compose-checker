@@ -17,6 +17,9 @@ A label `update-checker.constraint: "1.x"` works too, if you prefer labels.
 Usage:
     python compose_updates.py [docker-compose.yml ...] [--json] [--all]
 
+With no file, it uses a compose file in the current directory, else
+~/docker-compose.yml.
+
 Exit codes: 0 = everything up to date, 1 = updates available, 2 = errors only.
 Requires PyYAML (pip install pyyaml). Everything else is standard library.
 """
@@ -43,6 +46,11 @@ DOCKER_HUB = "docker.io"
 DOCKER_HUB_API = "registry-1.docker.io"
 USER_AGENT = "compose-updates/1.0"
 TIMEOUT = 20
+
+# Used when no file is given: the first one found in the current directory,
+# else the compose file in the home directory.
+DEFAULT_FILES = ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml")
+HOME_DEFAULT = Path("~/docker-compose.yml")
 
 # ---------------------------------------------------------------- compose file
 
@@ -358,16 +366,16 @@ def progress_line(r: Result) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("files", nargs="*", default=None, help="compose files (default: ./docker-compose.yml or ./compose.yaml)")
+    ap.add_argument("files", nargs="*", default=None, help="compose files (default: a compose file in the current directory, else ~/docker-compose.yml)")
     ap.add_argument("--json", action="store_true", help="print results as JSON")
     ap.add_argument("--all", action="store_true", help="also list images that are up to date")
     args = ap.parse_args(argv)
 
     files = [Path(f) for f in args.files] if args.files else [
-        p for p in map(Path, ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml")) if p.is_file()
+        p for p in (*map(Path, DEFAULT_FILES), HOME_DEFAULT.expanduser()) if p.is_file()
     ][:1]
     if not files:
-        ap.error("no compose file given and none found in the current directory")
+        ap.error(f"no compose file given and none found in the current directory or at {HOME_DEFAULT}")
 
     reg = Registry()
     results = []

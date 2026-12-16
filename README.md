@@ -23,7 +23,8 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json]
 ```
 
 - With no file, it uses the first of `compose.yaml`, `compose.yml`,
-  `docker-compose.yml` or `docker-compose.yaml` in the current directory.
+  `docker-compose.yml` or `docker-compose.yaml` in the current directory,
+  and falls back to `~/docker-compose.yml`.
 - Progress is printed per image as it is checked, followed by a summary table
   of images that have updates (or were skipped or failed).
 - `--all` also lists images that are up to date.

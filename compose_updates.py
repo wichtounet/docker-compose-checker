@@ -14,14 +14,25 @@ To stay on a version line, add a constraint to the service in the compose file:
 
 A label `update-checker.constraint: "1.x"` works too, if you prefer labels.
 
+Each image is also scanned for known vulnerabilities with Trivy
+(https://trivy.dev), and the suggested update is scanned too, so you can see
+whether upgrading fixes them. --no-security turns this off.
+
 Usage:
     python compose_updates.py [docker-compose.yml ...] [--json] [--all]
+                              [--no-security] [--trivy-container NAME | --no-trivy-container]
+                              [--severity HIGH,CRITICAL]
 
 With no file, it uses a compose file in the current directory, else
 ~/docker-compose.yml.
 
-Exit codes: 0 = everything up to date, 1 = updates available, 2 = errors only.
-Requires PyYAML (pip install pyyaml). Everything else is standard library.
+Exit codes: 0 = everything up to date, 1 = updates available, 2 = errors only,
+3 = known vulnerabilities found.
+Requires PyYAML (pip install pyyaml). The security scan runs Trivy inside the
+running container named "trivy" (a compose service, see the README). With
+--no-trivy-container, it uses Trivy if it is installed, else runs it with
+Docker, and is skipped with a warning when neither is available. Everything
+else is standard library.
 """
 from __future__ import annotations
 
@@ -30,11 +41,13 @@ import base64
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 try:
@@ -297,6 +310,9 @@ class Result:
     same_major: str | None = None
     note: str = ""
     constraint: str | None = None
+    vulns: VulnReport | None = None        # current tag, when scanned
+    vulns_after: VulnReport | None = None  # tag suggested in `newest`
+    security_note: str = ""
 
 
 def check(service: str, image_str: str, reg: Registry, constraint: str | None = None) -> Result:
@@ -330,15 +346,187 @@ def check(service: str, image_str: str, reg: Registry, constraint: str | None = 
     return Result(service, image_str, image.tag, "update", newest=newest.tag,
                   same_major=same_major[-1].tag if same_major else None)
 
+# ---------------------------------------------------------------- security
+#
+# Vulnerabilities come from Trivy, which reads the image layers (from the local
+# Docker daemon if the image is there, else from the registry) and matches the
+# OS packages and language dependencies it finds against its vulnerability
+# database. Counts are unique vulnerability ids, each at its highest severity.
+
+SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")
+SCAN_TIMEOUT = 900
+
+# When Trivy is not installed, it runs from its official image. Its database
+# is kept in a named volume so it is downloaded once, not on every run.
+TRIVY_IMAGE = os.environ.get("TRIVY_IMAGE", "aquasec/trivy:latest")
+TRIVY_CACHE_VOLUME = "compose-updates-trivy-cache"
+# By default, Trivy runs inside this container, a long-lived compose service
+# (see the README). --no-trivy-container falls back to a local Trivy or Docker.
+DEFAULT_TRIVY_CONTAINER = "trivy"
+# Set through the environment so older Trivy versions, which lack these
+# options, ignore them instead of failing.
+TRIVY_ENV = {"TRIVY_SKIP_VERSION_CHECK": "true", "TRIVY_DISABLE_TELEMETRY": "true"}
+
+
+def docker_socket() -> str | None:
+    host = os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock")
+    if host.startswith("unix://") and Path(host[len("unix://"):]).exists():
+        return host[len("unix://"):]
+    return None
+
+
+def trivy_in_container(name: str) -> tuple[list[str], str]:
+    """Run Trivy inside an existing container, e.g. a service of your compose file.
+
+    The container brings its own network, cache and Docker socket, so the
+    checker needs nothing but `docker exec`.
+    """
+    docker = shutil.which("docker")
+    if not docker:
+        raise RuntimeError("Docker is needed to use a Trivy container")
+    proc = subprocess.run([docker, "inspect", "-f", "{{.State.Running}}", name],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        err = proc.stderr.strip().splitlines()
+        if err and "no such" not in err[-1].lower():
+            raise RuntimeError(err[-1])
+        raise RuntimeError(f"no container named '{name}'")
+    if proc.stdout.strip() != "true":
+        raise RuntimeError(f"container '{name}' is not running")
+    cmd = [docker, "exec"]
+    for key, val in TRIVY_ENV.items():
+        cmd += ["-e", f"{key}={val}"]
+    return cmd + [name, "trivy"], f"Trivy in container {name}"
+
+
+def trivy_command() -> tuple[list[str], str] | None:
+    """How to run Trivy: a local install if there is one, else Docker.
+
+    Returns the command prefix and a short description, or None if neither works.
+    """
+    local = os.environ.get("TRIVY") or shutil.which("trivy")
+    if local:
+        return [local], f"Trivy at {local}"
+    docker = shutil.which("docker")
+    if not docker:
+        return None
+    cmd = [docker, "run", "--rm", "-v", f"{TRIVY_CACHE_VOLUME}:/root/.cache"]
+    sock = docker_socket()
+    if sock:  # lets Trivy scan images that are already pulled, without downloading them again
+        cmd += ["-v", f"{sock}:/var/run/docker.sock"]
+    for key, val in TRIVY_ENV.items():
+        cmd += ["-e", f"{key}={val}"]
+    return cmd + [TRIVY_IMAGE], f"Trivy in Docker ({TRIVY_IMAGE})"
+
+
+@dataclass
+class VulnReport:
+    counts: dict[str, int]   # unique vulnerability ids per severity
+    fixable: int             # ids for which a fixed package version exists
+    critical_ids: list[str]  # a few critical ids, for reference
+
+    @property
+    def total(self) -> int:
+        return sum(self.counts.values())
+
+    def summary(self) -> str:
+        if not self.total:
+            return "none known"
+        parts = [f"{n} {sev.lower()}" for sev, n in self.counts.items() if n]
+        return ", ".join(parts) + f" ({self.fixable} fixable)"
+
+    def short(self) -> str:
+        return " ".join(f"{n}{sev[0]}" for sev, n in self.counts.items() if n) or "0"
+
+
+def parse_trivy(report: dict, severities: list[str]) -> VulnReport:
+    worst: dict[str, str] = {}
+    fixable: set[str] = set()
+    for res in report.get("Results") or []:
+        for v in res.get("Vulnerabilities") or []:
+            vid, sev = v.get("VulnerabilityID"), (v.get("Severity") or "UNKNOWN").upper()
+            if not vid or sev not in severities:
+                continue
+            if vid not in worst or SEVERITIES.index(sev) < SEVERITIES.index(worst[vid]):
+                worst[vid] = sev
+            if v.get("FixedVersion"):
+                fixable.add(vid)
+    counts = {sev: sum(1 for s in worst.values() if s == sev) for sev in SEVERITIES if sev in severities}
+    critical = sorted(vid for vid, s in worst.items() if s == "CRITICAL")
+    return VulnReport(counts, len(fixable), critical[:5])
+
+
+class Scanner:
+    def __init__(self, trivy: list[str], severities: list[str]) -> None:
+        self.trivy = trivy
+        self.severities = severities
+        self.cache: dict[str, VulnReport] = {}
+
+    def scan(self, image: str) -> VulnReport:
+        if image in self.cache:
+            return self.cache[image]
+        cmd = [*self.trivy, "image", "--quiet", "--format", "json", "--scanners", "vuln",
+               "--severity", ",".join(self.severities), image]
+        env = {**TRIVY_ENV, **os.environ}
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SCAN_TIMEOUT, env=env)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"trivy scan of {image} timed out") from None
+        if proc.returncode != 0:
+            lines = [ln.strip(" \t*") for ln in proc.stderr.splitlines() if ln.strip()]
+            raise RuntimeError(f"trivy failed on {image}: {lines[-1] if lines else 'exit ' + str(proc.returncode)}")
+        report = parse_trivy(json.loads(proc.stdout or "{}"), self.severities)
+        self.cache[image] = report
+        return report
+
+
+def with_tag(image_str: str, tag: str) -> str:
+    """The same image reference with another tag (and no digest)."""
+    ref = image_str.split("@", 1)[0]
+    if ":" in ref.rsplit("/", 1)[-1]:
+        ref = ref.rsplit(":", 1)[0]
+    return f"{ref}:{tag}"
+
+
+def add_security(r: Result, scanner: Scanner) -> None:
+    """Scan the current image and, if it has findings and an update exists, the update."""
+    if r.status == "skipped":  # ignored, or not a version tag such as "latest"
+        return
+    try:
+        r.vulns = scanner.scan(r.image)
+        if r.vulns.total and r.newest:
+            r.vulns_after = scanner.scan(with_tag(r.image, r.newest))
+    except Exception as e:  # noqa: BLE001
+        r.security_note = str(e)
+
+
+def security_cell(r: Result) -> str:
+    if r.security_note:
+        return f"scan failed: {r.security_note}"
+    if r.vulns is None:
+        return ""
+    text = r.vulns.summary()
+    if r.vulns_after is not None:
+        text += f"; {r.newest}: {r.vulns_after.short()}"
+    return text
+
+
+def is_vulnerable(r: Result) -> bool:
+    return bool(r.vulns and r.vulns.total)
+
 # ---------------------------------------------------------------- output
 
 
-def print_table(results: list[Result], show_all: bool) -> None:
-    rows = [r for r in results if show_all or r.status != "up-to-date"]
+def print_table(results: list[Result], show_all: bool, security: bool = False) -> None:
+    rows = [r for r in results if show_all or r.status != "up-to-date" or is_vulnerable(r) or r.security_note]
     if not rows:
-        print("All images are up to date.")
+        print("All images are up to date" + (" with no known vulnerabilities." if security else "."))
         return
     head = ("SERVICE", "IMAGE", "STATUS", "LATEST", "LATEST SAME MAJOR")
+    if security:
+        head += ("VULNERABILITIES",)
+        # Most severe first, so urgent updates are at the top.
+        rows.sort(key=lambda r: tuple(-(r.vulns.counts.get(s, 0) if r.vulns else 0) for s in SEVERITIES))
     data = []
     for r in rows:
         name = parse_image(r.image)
@@ -346,11 +534,42 @@ def print_table(results: list[Result], show_all: bool) -> None:
         if name.registry != DOCKER_HUB:
             img = f"{name.registry}/{img}"
         sm = r.same_major if r.same_major and r.same_major != r.newest else ""
-        data.append((r.service, img, r.status, r.newest or r.note, sm))
+        row = (r.service, img, r.status, r.newest or r.note, sm)
+        if security:
+            row += (security_cell(r),)
+        data.append(row)
     widths = [max(len(str(x)) for x in col) for col in zip(head, *data)]
     widths[3] = min(widths[3], 70)
     for row in (head, *data):
         print("  ".join(str(c)[:w].ljust(w) for c, w in zip(row, widths)).rstrip())
+    if security:
+        print_security_summary(results)
+
+
+def print_security_summary(results: list[Result]) -> None:
+    vulnerable = [r for r in results if is_vulnerable(r)]
+    failed = sum(1 for r in results if r.security_note)
+    print()
+    if failed:
+        print(f"{failed} image(s) could not be scanned.")
+    if not vulnerable:
+        print("No known vulnerabilities at the selected severities" + (" in the images scanned." if failed else "."))
+        return
+    print(f"{len(vulnerable)} image(s) have known vulnerabilities.")
+    for r in vulnerable:
+        line = f"  {r.service}: {r.vulns.summary()}"
+        if r.vulns_after is not None:
+            if not r.vulns_after.total:
+                line += f"; updating to {r.newest} clears them all"
+            elif r.vulns_after.total < r.vulns.total:
+                line += f"; updating to {r.newest} leaves {r.vulns_after.short()}"
+            else:
+                line += f"; updating to {r.newest} does not reduce them ({r.vulns_after.short()})"
+        elif r.status != "update":
+            line += "; no newer tag to move to"
+        if r.vulns.critical_ids:
+            line += f" [{', '.join(r.vulns.critical_ids)}{', ...' if r.vulns.counts.get('CRITICAL', 0) > len(r.vulns.critical_ids) else ''}]"
+        print(line)
 
 
 def progress_line(r: Result) -> str:
@@ -364,12 +583,55 @@ def progress_line(r: Result) -> str:
     return "up to date"
 
 
+def security_progress(r: Result) -> str:
+    if r.security_note:
+        return f"; security scan failed: {r.security_note}"
+    if r.vulns is None:
+        return ""
+    text = f"; vulnerabilities: {r.vulns.summary()}"
+    if r.vulns_after is not None:
+        text += f", {r.newest}: {r.vulns_after.short()}"
+    return text
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("files", nargs="*", default=None, help="compose files (default: a compose file in the current directory, else ~/docker-compose.yml)")
     ap.add_argument("--json", action="store_true", help="print results as JSON")
     ap.add_argument("--all", action="store_true", help="also list images that are up to date")
+    ap.add_argument("--security", action=argparse.BooleanOptionalAction, default=None,
+                    help="scan images for known vulnerabilities with Trivy (default: on when Trivy is installed)")
+    ap.add_argument("--trivy-container", metavar="NAME",
+                    default=os.environ.get("TRIVY_CONTAINER", DEFAULT_TRIVY_CONTAINER) or None,
+                    help="run Trivy with docker exec inside this running container, e.g. a compose "
+                         f"service (default: {DEFAULT_TRIVY_CONTAINER})")
+    ap.add_argument("--no-trivy-container", dest="trivy_container", action="store_const", const=None,
+                    help="don't use a Trivy container: use a local Trivy, else start one with docker run")
+    ap.add_argument("--severity", default="HIGH,CRITICAL",
+                    help="severities to report from the security scan (default: HIGH,CRITICAL)")
     args = ap.parse_args(argv)
+
+    scanner = None
+    if args.security is not False:
+        severities = [s.strip().upper() for s in args.severity.split(",") if s.strip()]
+        bad = [s for s in severities if s not in SEVERITIES]
+        if bad or not severities:
+            ap.error(f"unknown severity {', '.join(bad) or '(empty)'}; use {','.join(SEVERITIES)}")
+        try:
+            found = trivy_in_container(args.trivy_container) if args.trivy_container else trivy_command()
+        except RuntimeError as e:
+            ap.error(f"{e}\nStart the Trivy service (see the README), pass --trivy-container NAME, "
+                     "or --no-trivy-container to use a local Trivy or docker run.")
+        install = "install Docker or Trivy (https://trivy.dev/latest/getting-started/installation/)"
+        if found:
+            scanner = Scanner(found[0], severities)
+            if not args.json:
+                print(f"Scanning for vulnerabilities with {found[1]}", file=sys.stderr)
+        elif args.security:
+            ap.error(f"--security needs Trivy or Docker: {install}")
+        else:
+            print(f"warning: neither Trivy nor Docker found, skipping the security scan ({install}, "
+                  "or pass --no-security to hide this warning)", file=sys.stderr)
 
     files = [Path(f) for f in args.files] if args.files else [
         p for p in (*map(Path, DEFAULT_FILES), HOME_DEFAULT.expanduser()) if p.is_file()
@@ -383,17 +645,22 @@ def main(argv: list[str] | None = None) -> int:
         for service, image, constraint in images_from_compose(f):
             r = check(service, image, reg, constraint)
             r.constraint = constraint
+            if scanner:
+                add_security(r, scanner)
             results.append(r)
             if not args.json:
                 where = f" [{constraint}]" if constraint else ""
-                print(f"  {service} ({image}){where}: {progress_line(r)}", file=sys.stderr, flush=True)
+                line = progress_line(r) + security_progress(r)
+                print(f"  {service} ({image}){where}: {line}", file=sys.stderr, flush=True)
 
     if args.json:
-        print(json.dumps([r.__dict__ for r in results], indent=2))
+        print(json.dumps([asdict(r) for r in results], indent=2))
     else:
         print(file=sys.stderr)
-        print_table(results, args.all)
+        print_table(results, args.all, security=bool(scanner))
 
+    if any(is_vulnerable(r) for r in results):
+        return 3
     if any(r.status == "update" for r in results):
         return 1
     if any(r.status == "error" for r in results):

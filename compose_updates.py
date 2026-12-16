@@ -27,8 +27,9 @@ With no file, it uses a compose file in the current directory, else
 
 Exit codes: 0 = everything up to date, 1 = updates available, 2 = errors only,
 3 = known vulnerabilities found.
-Requires PyYAML (pip install pyyaml), and Trivy for the security scan (skipped
-with a warning when Trivy is not installed). Everything else is standard library.
+Requires PyYAML (pip install pyyaml). The security scan uses Trivy if it is
+installed, else runs it with Docker, and is skipped with a warning when neither
+is available. Everything else is standard library.
 """
 from __future__ import annotations
 
@@ -352,6 +353,41 @@ def check(service: str, image_str: str, reg: Registry, constraint: str | None = 
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")
 SCAN_TIMEOUT = 900
 
+# When Trivy is not installed, it runs from its official image. Its database
+# is kept in a named volume so it is downloaded once, not on every run.
+TRIVY_IMAGE = os.environ.get("TRIVY_IMAGE", "aquasec/trivy:latest")
+TRIVY_CACHE_VOLUME = "compose-updates-trivy-cache"
+# Set through the environment so older Trivy versions, which lack these
+# options, ignore them instead of failing.
+TRIVY_ENV = {"TRIVY_SKIP_VERSION_CHECK": "true", "TRIVY_DISABLE_TELEMETRY": "true"}
+
+
+def docker_socket() -> str | None:
+    host = os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock")
+    if host.startswith("unix://") and Path(host[len("unix://"):]).exists():
+        return host[len("unix://"):]
+    return None
+
+
+def trivy_command() -> tuple[list[str], str] | None:
+    """How to run Trivy: a local install if there is one, else Docker.
+
+    Returns the command prefix and a short description, or None if neither works.
+    """
+    local = os.environ.get("TRIVY") or shutil.which("trivy")
+    if local:
+        return [local], f"Trivy at {local}"
+    docker = shutil.which("docker")
+    if not docker:
+        return None
+    cmd = [docker, "run", "--rm", "-v", f"{TRIVY_CACHE_VOLUME}:/root/.cache"]
+    sock = docker_socket()
+    if sock:  # lets Trivy scan images that are already pulled, without downloading them again
+        cmd += ["-v", f"{sock}:/var/run/docker.sock"]
+    for key, val in TRIVY_ENV.items():
+        cmd += ["-e", f"{key}={val}"]
+    return cmd + [TRIVY_IMAGE], f"Trivy in Docker ({TRIVY_IMAGE})"
+
 
 @dataclass
 class VulnReport:
@@ -391,7 +427,7 @@ def parse_trivy(report: dict, severities: list[str]) -> VulnReport:
 
 
 class Scanner:
-    def __init__(self, trivy: str, severities: list[str]) -> None:
+    def __init__(self, trivy: list[str], severities: list[str]) -> None:
         self.trivy = trivy
         self.severities = severities
         self.cache: dict[str, VulnReport] = {}
@@ -399,11 +435,9 @@ class Scanner:
     def scan(self, image: str) -> VulnReport:
         if image in self.cache:
             return self.cache[image]
-        cmd = [self.trivy, "image", "--quiet", "--format", "json", "--scanners", "vuln",
+        cmd = [*self.trivy, "image", "--quiet", "--format", "json", "--scanners", "vuln",
                "--severity", ",".join(self.severities), image]
-        # Set through the environment so older Trivy versions, which lack
-        # these options, ignore them instead of failing.
-        env = {"TRIVY_SKIP_VERSION_CHECK": "true", "TRIVY_DISABLE_TELEMETRY": "true", **os.environ}
+        env = {**TRIVY_ENV, **os.environ}
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SCAN_TIMEOUT, env=env)
         except subprocess.TimeoutExpired:
@@ -547,14 +581,16 @@ def main(argv: list[str] | None = None) -> int:
         bad = [s for s in severities if s not in SEVERITIES]
         if bad or not severities:
             ap.error(f"unknown severity {', '.join(bad) or '(empty)'}; use {','.join(SEVERITIES)}")
-        trivy = os.environ.get("TRIVY") or shutil.which("trivy")
-        install = "see https://trivy.dev/latest/getting-started/installation/"
-        if trivy:
-            scanner = Scanner(trivy, severities)
+        found = trivy_command()
+        install = "install Docker or Trivy (https://trivy.dev/latest/getting-started/installation/)"
+        if found:
+            scanner = Scanner(found[0], severities)
+            if not args.json:
+                print(f"Scanning for vulnerabilities with {found[1]}", file=sys.stderr)
         elif args.security:
-            ap.error(f"--security needs Trivy: {install}")
+            ap.error(f"--security needs Trivy or Docker: {install}")
         else:
-            print(f"warning: Trivy not found, skipping the security scan ({install}, "
+            print(f"warning: neither Trivy nor Docker found, skipping the security scan ({install}, "
                   "or pass --no-security to hide this warning)", file=sys.stderr)
 
     files = [Path(f) for f in args.files] if args.files else [

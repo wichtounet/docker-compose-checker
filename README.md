@@ -16,9 +16,12 @@ Requires Python 3.9+ and PyYAML.
 pip install -r requirements.txt
 ```
 
-Security alerts also need [Trivy](https://trivy.dev/latest/getting-started/installation/)
-on your `PATH`, for example `brew install trivy` or `apt install trivy` from
-Aqua's repository. Set `TRIVY=/path/to/trivy` to use another binary.
+Security alerts use [Trivy](https://trivy.dev). You don't need to install
+it: if Docker is available, the tool runs Trivy from its official image
+(`aquasec/trivy`). If Trivy is
+[installed](https://trivy.dev/latest/getting-started/installation/) on your
+`PATH`, that copy is used instead, since it starts faster. `TRIVY=/path/to/trivy`
+picks another binary, and `TRIVY_IMAGE=aquasec/trivy:0.77.0` pins the image.
 
 ## Usage
 
@@ -58,8 +61,8 @@ By default, every image is scanned with [Trivy](https://trivy.dev),
 which reads the image layers (from the local Docker daemon when the image is
 there, else from the registry) and matches the OS packages and language
 dependencies inside against its vulnerability database. This works for any
-tag, `latest` included. Images marked `ignore` are not scanned. If Trivy is
-not installed, the scan is skipped with a warning; pass `--security` to make
+tag, `latest` included. Images marked `ignore` are not scanned. If neither
+Trivy nor Docker is available, the scan is skipped with a warning; pass `--security` to make
 that an error instead, or `--no-security` to turn the scan off.
 
 When the current tag has findings and a newer tag is available, the newer tag
@@ -82,7 +85,11 @@ version exists. The newer tag scanned is the one in `LATEST`, so it respects
 your version constraints.
 
 The first scan downloads Trivy's vulnerability database (about 2 GB on disk), which
-Trivy then refreshes at most every 12 hours. Trivy's version check and
+Trivy then refreshes at most every 12 hours. With Docker, the database is kept
+in the `compose-updates-trivy-cache` volume, so it survives between runs
+(`docker volume rm compose-updates-trivy-cache` frees the space). The Docker
+socket is shared with the Trivy container so it can scan images you
+have already pulled without downloading them again. Trivy's version check and
 telemetry are turned off for these scans.
 
 ## Version constraints

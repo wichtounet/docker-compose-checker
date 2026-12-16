@@ -20,16 +20,19 @@ whether upgrading fixes them. --no-security turns this off.
 
 Usage:
     python compose_updates.py [docker-compose.yml ...] [--json] [--all]
-                              [--no-security] [--severity HIGH,CRITICAL]
+                              [--no-security] [--trivy-container NAME | --no-trivy-container]
+                              [--severity HIGH,CRITICAL]
 
 With no file, it uses a compose file in the current directory, else
 ~/docker-compose.yml.
 
 Exit codes: 0 = everything up to date, 1 = updates available, 2 = errors only,
 3 = known vulnerabilities found.
-Requires PyYAML (pip install pyyaml). The security scan uses Trivy if it is
-installed, else runs it with Docker, and is skipped with a warning when neither
-is available. Everything else is standard library.
+Requires PyYAML (pip install pyyaml). The security scan runs Trivy inside the
+running container named "trivy" (a compose service, see the README). With
+--no-trivy-container, it uses Trivy if it is installed, else runs it with
+Docker, and is skipped with a warning when neither is available. Everything
+else is standard library.
 """
 from __future__ import annotations
 
@@ -357,6 +360,9 @@ SCAN_TIMEOUT = 900
 # is kept in a named volume so it is downloaded once, not on every run.
 TRIVY_IMAGE = os.environ.get("TRIVY_IMAGE", "aquasec/trivy:latest")
 TRIVY_CACHE_VOLUME = "compose-updates-trivy-cache"
+# By default, Trivy runs inside this container, a long-lived compose service
+# (see the README). --no-trivy-container falls back to a local Trivy or Docker.
+DEFAULT_TRIVY_CONTAINER = "trivy"
 # Set through the environment so older Trivy versions, which lack these
 # options, ignore them instead of failing.
 TRIVY_ENV = {"TRIVY_SKIP_VERSION_CHECK": "true", "TRIVY_DISABLE_TELEMETRY": "true"}
@@ -381,6 +387,9 @@ def trivy_in_container(name: str) -> tuple[list[str], str]:
     proc = subprocess.run([docker, "inspect", "-f", "{{.State.Running}}", name],
                           capture_output=True, text=True)
     if proc.returncode != 0:
+        err = proc.stderr.strip().splitlines()
+        if err and "no such" not in err[-1].lower():
+            raise RuntimeError(err[-1])
         raise RuntimeError(f"no container named '{name}'")
     if proc.stdout.strip() != "true":
         raise RuntimeError(f"container '{name}' is not running")
@@ -592,9 +601,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--all", action="store_true", help="also list images that are up to date")
     ap.add_argument("--security", action=argparse.BooleanOptionalAction, default=None,
                     help="scan images for known vulnerabilities with Trivy (default: on when Trivy is installed)")
-    ap.add_argument("--trivy-container", metavar="NAME", default=os.environ.get("TRIVY_CONTAINER"),
-                    help="run Trivy inside this running container (e.g. a compose service) "
-                         "with docker exec, instead of starting one")
+    ap.add_argument("--trivy-container", metavar="NAME",
+                    default=os.environ.get("TRIVY_CONTAINER", DEFAULT_TRIVY_CONTAINER) or None,
+                    help="run Trivy with docker exec inside this running container, e.g. a compose "
+                         f"service (default: {DEFAULT_TRIVY_CONTAINER})")
+    ap.add_argument("--no-trivy-container", dest="trivy_container", action="store_const", const=None,
+                    help="don't use a Trivy container: use a local Trivy, else start one with docker run")
     ap.add_argument("--severity", default="HIGH,CRITICAL",
                     help="severities to report from the security scan (default: HIGH,CRITICAL)")
     args = ap.parse_args(argv)
@@ -608,7 +620,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             found = trivy_in_container(args.trivy_container) if args.trivy_container else trivy_command()
         except RuntimeError as e:
-            ap.error(str(e))
+            ap.error(f"{e}\nStart the Trivy service (see the README), pass --trivy-container NAME, "
+                     "or --no-trivy-container to use a local Trivy or docker run.")
         install = "install Docker or Trivy (https://trivy.dev/latest/getting-started/installation/)"
         if found:
             scanner = Scanner(found[0], severities)

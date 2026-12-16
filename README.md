@@ -16,17 +16,15 @@ Requires Python 3.9+ and PyYAML.
 pip install -r requirements.txt
 ```
 
-Security alerts use [Trivy](https://trivy.dev). You don't need to install
-it: if Docker is available, the tool runs Trivy from its official image
-(`aquasec/trivy`). If Trivy is
-[installed](https://trivy.dev/latest/getting-started/installation/) on your
-`PATH`, that copy is used instead, since it starts faster. `TRIVY=/path/to/trivy`
-picks another binary, and `TRIVY_IMAGE=aquasec/trivy:0.77.0` pins the image.
+Security alerts use [Trivy](https://trivy.dev), which by default runs in a
+`trivy` service of your compose file: see
+[The Trivy service](#the-trivy-service). Nothing needs installing on the host
+besides Docker.
 
 ## Usage
 
 ```sh
-python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME] [--severity HIGH,CRITICAL]
+python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL]
 ```
 
 - With no file, it uses the first of `compose.yaml`, `compose.yml`,
@@ -38,8 +36,9 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-securi
 - `--json` prints the results as JSON instead.
 - Each image is also scanned for known vulnerabilities, see below.
   `--no-security` turns the scan off.
-- `--trivy-container NAME` runs Trivy inside an existing container, see
-  [Running Trivy as a compose service](#running-trivy-as-a-compose-service).
+- `--trivy-container NAME` runs Trivy in another container than `trivy`
+  (also `TRIVY_CONTAINER=NAME`). `--no-trivy-container` doesn't use a
+  container, see [Without the Trivy service](#without-the-trivy-service).
 - `--severity` picks the severities reported by the scan, from
   `CRITICAL,HIGH,MEDIUM,LOW,UNKNOWN`. The default is `HIGH,CRITICAL`.
 
@@ -60,13 +59,13 @@ rate limits.
 ## Security alerts
 
 By default, every image is scanned with [Trivy](https://trivy.dev),
-which reads the image layers (from the local Docker daemon when the image is
+running in the `trivy` container, which reads the image layers (from the local Docker daemon when the image is
 there, else from the registry) and matches the OS packages and language
 dependencies inside against its vulnerability database. Images that are
 skipped by the update check (marked `ignore`, or on a tag that is not a version
-such as `latest`) are not scanned either. If neither
-Trivy nor Docker is available, the scan is skipped with a warning; pass `--security` to make
-that an error instead, or `--no-security` to turn the scan off.
+such as `latest`) are not scanned either. If the `trivy` container is
+missing or stopped, the checker stops with an error; `--no-security` turns the
+scan off.
 
 When the current tag has findings and a newer tag is available, the newer tag
 is scanned too, so you can tell whether upgrading fixes them:
@@ -87,21 +86,16 @@ vulnerability ids at their highest severity; "fixable" means a patched package
 version exists. The newer tag scanned is the one in `LATEST`, so it respects
 your version constraints.
 
-The first scan downloads Trivy's vulnerability database (about 2 GB on disk), which
-Trivy then refreshes at most every 12 hours. With Docker, the database is kept
-in the `compose-updates-trivy-cache` volume, so it survives between runs
-(`docker volume rm compose-updates-trivy-cache` frees the space). The Docker
-socket is shared with the Trivy container so it can scan images you
-have already pulled without downloading them again. Trivy's version check and
+The first scan downloads Trivy's vulnerability database (about 2 GB on disk),
+which Trivy then refreshes at most every 12 hours. Trivy's version check and
 telemetry are turned off for these scans.
 
-### Running Trivy as a compose service
+### The Trivy service
 
-If your containers don't get networking from a plain `docker run` (for
-example because you manage Docker networks and firewall rules yourself), run
-Trivy as a long-lived service next to your others, and let the checker
-`docker exec` into it. The service uses whatever network you give it, and the
-checker starts no container of its own.
+Trivy runs as a long-lived service next to your others, and the checker
+`docker exec`s into it. The service uses whatever network you give it, so
+this works when you manage Docker networks and firewall rules yourself, and
+the checker starts no container of its own.
 
 ```yaml
 services:
@@ -124,14 +118,23 @@ The container needs outbound HTTPS to `mirror.gcr.io` and `ghcr.io` (the
 vulnerability database) and to the registries of the images you scan, for
 images that are not pulled locally.
 
-Then point the checker at it:
-
-```sh
-python compose_updates.py --trivy-container trivy
-# or: TRIVY_CONTAINER=trivy python compose_updates.py
-```
-
+The checker uses the container named `trivy` by default. If yours has
+another name, pass `--trivy-container NAME` or set `TRIVY_CONTAINER=NAME`.
 The `trivy` service itself is on `latest`, so the update check skips it.
+
+### Without the Trivy service
+
+With `--no-trivy-container` (or `TRIVY_CONTAINER=` set to empty), the checker
+uses Trivy from your `PATH` if it is
+[installed](https://trivy.dev/latest/getting-started/installation/), else
+starts the official image with `docker run` for each scan. That container
+needs networking from a plain `docker run`. Its database is kept in the
+`compose-updates-trivy-cache` volume (`docker volume rm
+compose-updates-trivy-cache` frees the space), and the Docker socket is shared
+with it so it can scan images you have already pulled. `TRIVY=/path/to/trivy`
+picks another binary, and `TRIVY_IMAGE=aquasec/trivy:0.77.0` pins the image.
+If neither Trivy nor Docker is available, the scan is skipped with a warning;
+pass `--security` to make that an error instead.
 
 ## Version constraints
 

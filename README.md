@@ -78,7 +78,7 @@ vulnerability ids at their highest severity; "fixable" means a patched package
 version exists. The newer tag scanned is the one in `LATEST`, so it respects
 your version constraints.
 
-The first scan downloads Trivy's vulnerability database (about 80 MB), which
+The first scan downloads Trivy's vulnerability database (about 2 GB on disk), which
 Trivy then refreshes at most every 12 hours. Trivy's version check and
 telemetry are turned off for these scans.
 

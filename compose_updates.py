@@ -28,6 +28,7 @@ Usage:
     python compose_updates.py [docker-compose.yml ...] [--json] [--all]
                               [--no-security] [--trivy-container NAME | --no-trivy-container]
                               [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest]
+                              [--no-color]
 
 With no file, it uses a compose file in the current directory, else
 ~/docker-compose.yml.
@@ -683,13 +684,63 @@ def drift_fix(r: Result) -> str:
     return f"docker compose up -d {r.service}"
 
 # ---------------------------------------------------------------- output
+#
+# Each image gets a mark so the state can be read at a glance: a green check
+# when there is nothing to do, a yellow arrow when an update is available, a
+# yellow "!" when the running containers differ from the file, a red cross for
+# errors, and a grey dash for skipped images. Images with known vulnerabilities
+# get a red cross in the vulnerability summary. Colors are
+# used on a terminal only, and not when NO_COLOR is set (https://no-color.org).
+
+GREEN, YELLOW, RED, GREY = "32", "33", "31", "90"
+MARKS = {"ok": ("\u2714", "OK", GREEN), "update": ("\u2191", "UP", YELLOW), "drift": ("!", "!!", YELLOW),
+         "bad": ("\u2718", "XX", RED), "skip": ("-", "--", GREY)}
+
+
+class Style:
+    def __init__(self, stream, color: bool | None = None) -> None:
+        tty = hasattr(stream, "isatty") and stream.isatty()
+        if color is None:
+            color = tty and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+        self.color = color
+        try:
+            "\u2714\u2191\u2718".encode(getattr(stream, "encoding", None) or "ascii")
+            self.unicode = True
+        except (UnicodeEncodeError, LookupError):
+            self.unicode = False
+
+    def paint(self, text: str, code: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if self.color else text
+
+    def mark(self, kind: str) -> str:
+        uni, ascii_, code = MARKS[kind]
+        return self.paint((uni if self.unicode else ascii_).ljust(2), code)
+
+
+OUT = Style(sys.stdout)
+ERR = Style(sys.stderr)
+
+
+def mark_kind(r: Result) -> str:
+    """What there is to do for an image: errors first, then drift, then updates.
+
+    Vulnerabilities don't change this mark; they are marked in their own summary."""
+    if r.status in ("error", "orphan"):
+        return "bad"
+    if r.drift:
+        return "drift"
+    if r.status == "update":
+        return "update"
+    if r.status == "skipped":
+        return "skip"
+    return "ok"
 
 
 def print_table(results: list[Result], show_all: bool, security: bool = False) -> None:
     results = [r for r in results if r.status != "orphan"]  # listed with the drift
     rows = [r for r in results if show_all or r.status != "up-to-date" or is_vulnerable(r) or r.security_note]
     if not rows:
-        print("All images are up to date" + (" with no known vulnerabilities." if security else "."))
+        print(OUT.mark("ok") + "All images are up to date" + (" with no known vulnerabilities." if security else "."))
         return
     head = ("SERVICE", "IMAGE", "STATUS", "LATEST", "LATEST SAME MAJOR")
     if security:
@@ -709,8 +760,9 @@ def print_table(results: list[Result], show_all: bool, security: bool = False) -
         data.append(row)
     widths = [max(len(str(x)) for x in col) for col in zip(head, *data)]
     widths[3] = min(widths[3], 70)
-    for row in (head, *data):
-        print("  ".join(str(c)[:w].ljust(w) for c, w in zip(row, widths)).rstrip())
+    marks = ["  "] + [OUT.mark(mark_kind(r)) for r in rows]
+    for m, row in zip(marks, (head, *data)):
+        print(m + "  ".join(str(c)[:w].ljust(w) for c, w in zip(row, widths)).rstrip())
     if security:
         print_security_summary(results)
 
@@ -720,13 +772,13 @@ def print_security_summary(results: list[Result]) -> None:
     failed = sum(1 for r in results if r.security_note)
     print()
     if failed:
-        print(f"{failed} image(s) could not be scanned.")
+        print(OUT.mark("bad") + f"{failed} image(s) could not be scanned.")
     if not vulnerable:
-        print("No known vulnerabilities at the selected severities" + (" in the images scanned." if failed else "."))
+        print(OUT.mark("ok") + "No known vulnerabilities at the selected severities" + (" in the images scanned." if failed else "."))
         return
-    print(f"{len(vulnerable)} image(s) have known vulnerabilities.")
+    print(OUT.mark("bad") + f"{len(vulnerable)} image(s) have known vulnerabilities.")
     for r in vulnerable:
-        line = f"  {r.service}: {r.vulns.summary()}"
+        line = f"  {OUT.mark('bad')}{r.service}: {r.vulns.summary()}"
         if r.vulns_after is not None:
             if not r.vulns_after.total:
                 line += f"; updating to {r.newest} clears them all"
@@ -744,19 +796,19 @@ def print_security_summary(results: list[Result]) -> None:
 def print_drift_summary(results: list[Result], skipped: list[str]) -> None:
     print()
     for line in skipped:
-        print(line)
+        print(OUT.mark("bad" if "failed" in line else "skip") + line)
     drifted = [r for r in results if r.drift]
     failed = [r for r in results if r.drift_note]
     for r in failed:
-        print(f"  {r.service}: {r.drift_note}")
+        print(OUT.mark("bad") + f"{r.service}: {r.drift_note}")
     if not drifted:
         if not skipped:
-            print("No drift: the running containers match the compose file.")
+            print(OUT.mark("ok") + "No drift: the running containers match the compose file.")
         return
-    print(f"{len(drifted)} service(s) differ from the compose file:")
+    print(OUT.mark("drift") + f"{len(drifted)} service(s) differ from the compose file:")
     for r in drifted:
         fix = ("docker compose up -d --remove-orphans" if r.status == "orphan" else drift_fix(r))
-        print(f"  {r.service}: {'; '.join(r.drift)}  ->  {fix}")
+        print(f"  {OUT.mark('bad' if r.status == 'orphan' else 'drift')}{r.service}: {'; '.join(r.drift)}  ->  {fix}")
 
 
 def progress_line(r: Result) -> str:
@@ -806,7 +858,11 @@ def main(argv: list[str] | None = None) -> int:
                          "(default: on when Docker is available)")
     ap.add_argument("--no-registry-digest", dest="registry_digest", action="store_false",
                     help="in the drift check, don't ask the registry whether a tag changed since it was pulled")
+    ap.add_argument("--color", action=argparse.BooleanOptionalAction, default=None,
+                    help="color the status marks (default: on a terminal, unless NO_COLOR is set)")
     args = ap.parse_args(argv)
+    global OUT, ERR
+    OUT, ERR = Style(sys.stdout, args.color), Style(sys.stderr, args.color)
 
     docker = None
     if args.drift is not False:
@@ -881,7 +937,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.json:
                 where = f" [{constraint}]" if constraint else ""
                 line = progress_line(r) + security_progress(r) + drift_progress(r)
-                print(f"  {service} ({image}){where}: {line}", file=sys.stderr, flush=True)
+                print(f"  {ERR.mark(mark_kind(r))}{service} ({image}){where}: {line}", file=sys.stderr, flush=True)
         for c in proj.orphans if proj else []:
             results.append(Result(c.service, c.image_ref, "", "orphan",
                                   drift=[f"container {c.name} is not in the compose file any more"]))

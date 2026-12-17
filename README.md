@@ -24,7 +24,7 @@ besides Docker.
 ## Usage
 
 ```sh
-python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest]
+python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-color]
 ```
 
 - With no file, it uses the first of `compose.yaml`, `compose.yml`,
@@ -33,6 +33,21 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-securi
 - Progress is printed per image as it is checked, followed by a summary table
   of images that have updates (or were skipped or failed).
 - `--all` also lists images that are up to date.
+- Each image, in the progress and in the table, starts with a mark:
+
+  | Mark | Color | Meaning |
+  |------|-------|---------|
+  | ✔ | green | up to date, nothing to do |
+  | ↑ | yellow | an update is available |
+  | ! | yellow | the running containers differ from the compose file |
+  | ✘ | red | the check failed, or an orphan container |
+  | - | grey | skipped (`ignore`, or not a version tag) |
+
+  Vulnerabilities don't change these marks: images with known
+  vulnerabilities get a red ✘ in the vulnerability summary below the table. Colors are used on a terminal only; `--no-color` or `NO_COLOR=1` turns
+  them off, `--color` forces them on (for `less -R` or a cron mail viewer).
+  Where the output can't show these symbols, `OK`, `UP`, `!!`, `XX` and `--`
+  are used instead.
 - `--json` prints the results as JSON instead.
 - Each image is also scanned for known vulnerabilities, see below.
   `--no-security` turns the scan off.

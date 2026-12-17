@@ -24,7 +24,7 @@ besides Docker.
 ## Usage
 
 ```sh
-python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL]
+python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest]
 ```
 
 - With no file, it uses the first of `compose.yaml`, `compose.yml`,
@@ -41,6 +41,9 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-securi
   container, see [Without the Trivy service](#without-the-trivy-service).
 - `--severity` picks the severities reported by the scan, from
   `CRITICAL,HIGH,MEDIUM,LOW,UNKNOWN`. The default is `HIGH,CRITICAL`.
+- The running containers are compared with the compose file, see
+  [Drift check](#drift-check). `--no-drift` turns this off, and
+  `--no-registry-digest` skips its registry lookups.
 
 `${VAR}` references in image names are resolved from a `.env` file next to
 the compose file and from the environment. Credentials from
@@ -55,6 +58,9 @@ rate limits.
 | 1 | At least one update is available |
 | 2 | Errors only, no updates found |
 | 3 | Known vulnerabilities found |
+| 4 | The running containers differ from the compose file |
+
+When several apply, the first of 3, 4, 1, 2 wins.
 
 ## Security alerts
 
@@ -135,6 +141,50 @@ with it so it can scan images you have already pulled. `TRIVY=/path/to/trivy`
 picks another binary, and `TRIVY_IMAGE=aquasec/trivy:0.77.0` pins the image.
 If neither Trivy nor Docker is available, the scan is skipped with a warning;
 pass `--security` to make that an error instead.
+
+## Drift check
+
+The checker also compares the containers that are running with what the
+compose file says, to catch services you updated in the file but never
+restarted. It needs the `docker` CLI and access to the daemon (root or the
+`docker` group), and runs by default when it has them; `--drift` makes a
+missing Docker an error, `--no-drift` turns the check off.
+
+| Drift | Means | Fix |
+|-------|-------|-----|
+| no container | The service was never started | `docker compose up -d SERVICE` |
+| container is exited | It stopped or crashed | `docker compose up -d SERVICE` |
+| runs IMAGE, the compose file has IMAGE | The file was edited since the container was created | `docker compose up -d SERVICE` |
+| runs an older pull of TAG | The tag was pulled again but the container not recreated | `docker compose up -d SERVICE` |
+| the registry has a newer TAG image | The tag was rebuilt upstream since you pulled it (common for `latest` and for patched images) | `docker compose pull SERVICE && docker compose up -d SERVICE` |
+| not in the compose file any more | A container of a service you removed | `docker compose up -d --remove-orphans` |
+
+```
+5 service(s) differ from the compose file:
+  old: runs alpine:3.19, the compose file has alpine:3.20  ->  docker compose up -d old
+  stale: runs an older pull of 3.18, recreate it  ->  docker compose up -d stale
+  repulled: the registry has a newer 3.16 image than the one pulled  ->  docker compose pull repulled && docker compose up -d repulled
+  missing: no container, the service was never started  ->  docker compose up -d missing
+  gone: container stack-gone-1 is not in the compose file any more  ->  docker compose up -d --remove-orphans
+```
+
+Containers are found by the labels Docker Compose puts on them: those whose
+`com.docker.compose.project.config_files` label lists this file, or whose
+project is the one `docker compose` would use for it (`COMPOSE_PROJECT_NAME`,
+the file's top-level `name:`, else its directory's name). Containers made by
+`docker compose run` are left out. If no container matches, the check says so
+once and is skipped, so running the checker on a copy of the file elsewhere
+doesn't report every service as missing.
+
+The registry lookup is a `HEAD` request for the tag's manifest, which Docker
+Hub doesn't count against its pull limit. It runs for every image that was
+pulled from a registry, including `latest` ones that the update check skips,
+but not for services marked `ignore`. Images you built or loaded locally have
+nothing to compare with and are left out.
+
+In `--json` output each result has a `drift` list (empty when the service
+matches) and a `drift_note` for lookups that failed. Containers of removed
+services appear as results with status `orphan`.
 
 ## Version constraints
 

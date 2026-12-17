@@ -18,16 +18,22 @@ Each image is also scanned for known vulnerabilities with Trivy
 (https://trivy.dev), and the suggested update is scanned too, so you can see
 whether upgrading fixes them. --no-security turns this off.
 
+The running containers are compared with the compose file too (the drift
+check): services that are missing or stopped, containers on another image or
+on an older pull of their tag than the file says, tags that changed on the
+registry since they were pulled, and containers of services no longer in the
+file. --no-drift turns this off.
+
 Usage:
     python compose_updates.py [docker-compose.yml ...] [--json] [--all]
                               [--no-security] [--trivy-container NAME | --no-trivy-container]
-                              [--severity HIGH,CRITICAL]
+                              [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest]
 
 With no file, it uses a compose file in the current directory, else
 ~/docker-compose.yml.
 
 Exit codes: 0 = everything up to date, 1 = updates available, 2 = errors only,
-3 = known vulnerabilities found.
+3 = known vulnerabilities found, 4 = the running containers differ from the file.
 Requires PyYAML (pip install pyyaml). The security scan runs Trivy inside the
 running container named "trivy" (a compose service, see the README). With
 --no-trivy-container, it uses Trivy if it is installed, else runs it with
@@ -177,12 +183,21 @@ def docker_credentials(registry: str) -> str | None:
     return None
 
 
+# Multi-platform indexes first: that is the digest `docker pull` records.
+MANIFEST_TYPES = ", ".join((
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+))
+
+
 class Registry:
     def __init__(self) -> None:
         self.tokens: dict[tuple[str, str], str] = {}
 
-    def _request(self, url: str, headers: dict[str, str]):
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **headers})
+    def _request(self, url: str, headers: dict[str, str], method: str = "GET"):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **headers}, method=method)
         return urllib.request.urlopen(req, timeout=TIMEOUT)
 
     def _token(self, image: ImageRef, challenge: str) -> str:
@@ -210,16 +225,26 @@ class Registry:
         self.tokens[key] = token
         return token
 
-    def _get(self, image: ImageRef, url: str):
+    def _get(self, image: ImageRef, url: str, headers: dict[str, str] | None = None, method: str = "GET"):
         key = (image.api_host, image.repository)
-        headers = {"Authorization": self.tokens[key]} if key in self.tokens else {}
+        headers = dict(headers or {})
+        auth = {"Authorization": self.tokens[key]} if key in self.tokens else {}
         try:
-            return self._request(url, headers)
+            return self._request(url, {**headers, **auth}, method)
         except urllib.error.HTTPError as e:
             if e.code != 401 or key in self.tokens:
                 raise
             challenge = e.headers.get("WWW-Authenticate", "")
-            return self._request(url, {"Authorization": self._token(image, challenge)})
+            return self._request(url, {**headers, "Authorization": self._token(image, challenge)}, method)
+
+    def manifest_digest(self, image: ImageRef) -> str:
+        """Digest the registry serves for the image's tag (a HEAD request, free of Docker Hub's pull limit)."""
+        url = f"https://{image.api_host}/v2/{image.repository}/manifests/{image.tag}"
+        with self._get(image, url, {"Accept": MANIFEST_TYPES}, method="HEAD") as resp:
+            digest = resp.headers.get("Docker-Content-Digest")
+        if not digest:
+            raise RuntimeError("registry did not return a digest")
+        return digest
 
     def list_tags(self, image: ImageRef) -> list[str]:
         base = f"https://{image.api_host}"
@@ -313,6 +338,8 @@ class Result:
     vulns: VulnReport | None = None        # current tag, when scanned
     vulns_after: VulnReport | None = None  # tag suggested in `newest`
     security_note: str = ""
+    drift: list[str] = field(default_factory=list)  # how the running containers differ from the file
+    drift_note: str = ""
 
 
 def check(service: str, image_str: str, reg: Registry, constraint: str | None = None) -> Result:
@@ -514,10 +541,152 @@ def security_cell(r: Result) -> str:
 def is_vulnerable(r: Result) -> bool:
     return bool(r.vulns and r.vulns.total)
 
+# ---------------------------------------------------------------- drift
+#
+# Drift is when the containers that run differ from what the compose file says:
+# a service that was never started or has stopped, a container still on the
+# image of an older compose file (edited, but no `docker compose up -d` since),
+# a container on an older pull of its tag (pulled, but not recreated), a tag
+# that changed on the registry since it was pulled, or a container whose
+# service is no longer in the file. Containers are found by the labels Docker
+# Compose puts on them, so no container names need to be configured.
+
+LABEL = "com.docker.compose."
+
+
+def compose_project_name(path: Path, data: dict) -> str:
+    """The project name `docker compose` would use for this file."""
+    env = load_env(path)
+    name = os.environ.get("COMPOSE_PROJECT_NAME") or data.get("name") or path.resolve().parent.name
+    return re.sub(r"[^a-z0-9_-]", "", interpolate(str(name), env).lower())
+
+
+def same_image(a: ImageRef, b: ImageRef) -> bool:
+    return (a.registry, a.repository, a.tag, a.digest) == (b.registry, b.repository, b.tag, b.digest)
+
+
+@dataclass
+class Container:
+    name: str
+    service: str
+    running: bool
+    status: str
+    image_ref: str   # the image as written when the container was created
+    image_id: str    # the image it actually runs
+
+    @classmethod
+    def from_inspect(cls, c: dict) -> Container:
+        labels = c.get("Config", {}).get("Labels") or {}
+        state = c.get("State") or {}
+        return cls(c.get("Name", "").lstrip("/"), labels.get(LABEL + "service", ""),
+                   bool(state.get("Running")), state.get("Status", "unknown"),
+                   c.get("Config", {}).get("Image", ""), c.get("Image", ""))
+
+
+class Docker:
+    """The containers and images of the local Docker daemon, through the docker CLI."""
+
+    def __init__(self, docker: str) -> None:
+        self.docker = docker
+        self._containers: list[dict] | None = None
+        self._images: dict[str, dict | None] = {}
+
+    def _run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+        proc = subprocess.run([self.docker, *args], capture_output=True, text=True, timeout=120)
+        if check and proc.returncode != 0:
+            err = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+            raise RuntimeError(err[-1] if err else f"docker {args[0]} failed")
+        return proc
+
+    def compose_containers(self) -> list[dict]:
+        """Every container created by Docker Compose, as `docker inspect` shows it."""
+        if self._containers is None:
+            ids = self._run("ps", "-a", "-q", "--no-trunc", "--filter", f"label={LABEL}service").stdout.split()
+            self._containers = json.loads(self._run("inspect", *ids).stdout) if ids else []
+        return self._containers
+
+    def project_containers(self, path: Path, project: str) -> list[dict]:
+        """Containers of this compose file: listed in its config_files label, or in its project."""
+        target = path.resolve()
+        out = []
+        for c in self.compose_containers():
+            labels = c.get("Config", {}).get("Labels") or {}
+            if labels.get(LABEL + "oneoff", "False").lower() == "true":  # `docker compose run`
+                continue
+            files = [f for f in labels.get(LABEL + "project.config_files", "").split(",") if f]
+            if labels.get(LABEL + "project") == project or any(Path(f).resolve() == target for f in files):
+                out.append(c)
+        return out
+
+    def image(self, ref: str) -> dict | None:
+        """`docker image inspect` of a local image, or None when it is not pulled."""
+        if ref not in self._images:
+            proc = self._run("image", "inspect", ref, check=False)
+            self._images[ref] = json.loads(proc.stdout)[0] if proc.returncode == 0 and proc.stdout.strip() else None
+        return self._images[ref]
+
+
+@dataclass
+class ProjectDrift:
+    project: str
+    containers: list[Container]
+    orphans: list[Container]
+
+
+def load_project(docker: Docker, path: Path) -> ProjectDrift:
+    data = yaml.safe_load(path.read_text()) or {}
+    project = compose_project_name(path, data)
+    services = set((data.get("services") or {}).keys())
+    containers = [Container.from_inspect(c) for c in docker.project_containers(path, project)]
+    containers.sort(key=lambda c: c.name)
+    return ProjectDrift(project, [c for c in containers if c.service in services],
+                        [c for c in containers if c.service not in services])
+
+
+def add_drift(r: Result, proj: ProjectDrift, docker: Docker, reg: Registry, check_registry: bool) -> None:
+    """Compare the containers of r.service with the compose file."""
+    mine = [c for c in proj.containers if c.service == r.service]
+    if not mine:
+        r.drift.append("no container, the service was never started")
+        return
+    want = parse_image(r.image)
+    local = docker.image(r.image)
+    for c in mine:
+        who = f"{c.name}: " if len(mine) > 1 else ""
+        if not c.running:
+            r.drift.append(f"{who}container is {c.status}")
+        # Some Compose versions record the image ID instead of its name.
+        named = c.image_ref and not c.image_ref.startswith("sha256:")
+        if named and not same_image(parse_image(c.image_ref), want):
+            r.drift.append(f"{who}runs {c.image_ref}, the compose file has {r.image}")
+        elif local and c.image_id and c.image_id != local.get("Id"):
+            r.drift.append(f"{who}runs an older pull of {want.tag}, recreate it")
+    if not check_registry or not local or want.digest:
+        return
+    pulled = [d.split("@", 1)[1] for d in local.get("RepoDigests") or []
+              if "@" in d and same_image(parse_image(d.split("@", 1)[0]), parse_image(f"{want.registry}/{want.repository}"))]
+    if not pulled:  # built or loaded locally, nothing to compare with
+        return
+    try:
+        remote = reg.manifest_digest(want)
+    except Exception as e:  # noqa: BLE001
+        r.drift_note = f"registry digest check failed: {e}"
+        return
+    if remote not in pulled:
+        r.drift.append(f"the registry has a newer {want.tag} image than the one pulled")
+
+
+def drift_fix(r: Result) -> str:
+    """The command that brings the service back in line."""
+    if any("registry has a newer" in d for d in r.drift):
+        return f"docker compose pull {r.service} && docker compose up -d {r.service}"
+    return f"docker compose up -d {r.service}"
+
 # ---------------------------------------------------------------- output
 
 
 def print_table(results: list[Result], show_all: bool, security: bool = False) -> None:
+    results = [r for r in results if r.status != "orphan"]  # listed with the drift
     rows = [r for r in results if show_all or r.status != "up-to-date" or is_vulnerable(r) or r.security_note]
     if not rows:
         print("All images are up to date" + (" with no known vulnerabilities." if security else "."))
@@ -572,6 +741,24 @@ def print_security_summary(results: list[Result]) -> None:
         print(line)
 
 
+def print_drift_summary(results: list[Result], skipped: list[str]) -> None:
+    print()
+    for line in skipped:
+        print(line)
+    drifted = [r for r in results if r.drift]
+    failed = [r for r in results if r.drift_note]
+    for r in failed:
+        print(f"  {r.service}: {r.drift_note}")
+    if not drifted:
+        if not skipped:
+            print("No drift: the running containers match the compose file.")
+        return
+    print(f"{len(drifted)} service(s) differ from the compose file:")
+    for r in drifted:
+        fix = ("docker compose up -d --remove-orphans" if r.status == "orphan" else drift_fix(r))
+        print(f"  {r.service}: {'; '.join(r.drift)}  ->  {fix}")
+
+
 def progress_line(r: Result) -> str:
     if r.status == "update":
         line = f"update available -> {r.newest}"
@@ -594,6 +781,11 @@ def security_progress(r: Result) -> str:
     return text
 
 
+def drift_progress(r: Result) -> str:
+    text = f"; drift: {'; '.join(r.drift)}" if r.drift else ""
+    return text + (f"; {r.drift_note}" if r.drift_note else "")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("files", nargs="*", default=None, help="compose files (default: a compose file in the current directory, else ~/docker-compose.yml)")
@@ -609,7 +801,27 @@ def main(argv: list[str] | None = None) -> int:
                     help="don't use a Trivy container: use a local Trivy, else start one with docker run")
     ap.add_argument("--severity", default="HIGH,CRITICAL",
                     help="severities to report from the security scan (default: HIGH,CRITICAL)")
+    ap.add_argument("--drift", action=argparse.BooleanOptionalAction, default=None,
+                    help="compare the running containers with the compose file "
+                         "(default: on when Docker is available)")
+    ap.add_argument("--no-registry-digest", dest="registry_digest", action="store_false",
+                    help="in the drift check, don't ask the registry whether a tag changed since it was pulled")
     args = ap.parse_args(argv)
+
+    docker = None
+    if args.drift is not False:
+        found_docker = shutil.which("docker")
+        try:
+            if not found_docker:
+                raise RuntimeError("docker not found")
+            docker = Docker(found_docker)
+            docker.compose_containers()
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+            docker = None
+            if args.drift:
+                ap.error(f"--drift needs access to Docker: {e}")
+            print(f"warning: skipping the drift check, Docker is not reachable ({e}); "
+                  "pass --no-drift to hide this warning", file=sys.stderr)
 
     scanner = None
     if args.security is not False:
@@ -641,26 +853,51 @@ def main(argv: list[str] | None = None) -> int:
 
     reg = Registry()
     results = []
+    drift_skipped = []
     for f in files:
+        proj = None
+        if docker:
+            try:
+                proj = load_project(docker, f)
+            except RuntimeError as e:
+                drift_skipped.append(f"Drift check of {f} failed: {e}")
+            else:
+                if not proj.containers and not proj.orphans:
+                    drift_skipped.append(f"No containers found for {f} (project '{proj.project}'), "
+                                         "drift check skipped.")
+                    proj = None
         for service, image, constraint in images_from_compose(f):
             r = check(service, image, reg, constraint)
             r.constraint = constraint
             if scanner:
                 add_security(r, scanner)
+            if proj:
+                ignored = r.status == "skipped" and r.note == "ignored by constraint"
+                try:
+                    add_drift(r, proj, docker, reg, args.registry_digest and not ignored)
+                except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+                    r.drift_note = f"drift check failed: {e}"
             results.append(r)
             if not args.json:
                 where = f" [{constraint}]" if constraint else ""
-                line = progress_line(r) + security_progress(r)
+                line = progress_line(r) + security_progress(r) + drift_progress(r)
                 print(f"  {service} ({image}){where}: {line}", file=sys.stderr, flush=True)
+        for c in proj.orphans if proj else []:
+            results.append(Result(c.service, c.image_ref, "", "orphan",
+                                  drift=[f"container {c.name} is not in the compose file any more"]))
 
     if args.json:
         print(json.dumps([asdict(r) for r in results], indent=2))
     else:
         print(file=sys.stderr)
         print_table(results, args.all, security=bool(scanner))
+        if docker:
+            print_drift_summary(results, drift_skipped)
 
     if any(is_vulnerable(r) for r in results):
         return 3
+    if any(r.drift for r in results):
+        return 4
     if any(r.status == "update" for r in results):
         return 1
     if any(r.status == "error" for r in results):

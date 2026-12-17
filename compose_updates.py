@@ -686,9 +686,10 @@ def drift_fix(r: Result) -> str:
 # ---------------------------------------------------------------- output
 #
 # Each image gets a mark so the state can be read at a glance: a green check
-# when all is well, a yellow arrow when an update is available, a yellow "!"
-# when the running containers differ from the file, a red cross for known
-# vulnerabilities and errors, and a grey dash for skipped images. Colors are
+# when there is nothing to do, a yellow arrow when an update is available, a
+# yellow "!" when the running containers differ from the file, a red cross for
+# errors, and a grey dash for skipped images. Images with known vulnerabilities
+# get a red cross in the vulnerability summary. Colors are
 # used on a terminal only, and not when NO_COLOR is set (https://no-color.org).
 
 GREEN, YELLOW, RED, GREY = "32", "33", "31", "90"
@@ -721,8 +722,10 @@ ERR = Style(sys.stderr)
 
 
 def mark_kind(r: Result) -> str:
-    """Worst state of an image: its vulnerabilities, errors, drift, then updates."""
-    if r.status in ("error", "orphan") or is_vulnerable(r) or r.security_note or r.drift_note:
+    """What there is to do for an image: errors first, then drift, then updates.
+
+    Vulnerabilities don't change this mark; they are marked in their own summary."""
+    if r.status in ("error", "orphan"):
         return "bad"
     if r.drift:
         return "drift"

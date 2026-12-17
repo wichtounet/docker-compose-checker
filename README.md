@@ -40,11 +40,11 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-securi
   | ✔ | green | up to date, nothing to do |
   | ↑ | yellow | an update is available |
   | ! | yellow | the running containers differ from the compose file |
-  | ✘ | red | known vulnerabilities, a failed check or scan, or an orphan container |
+  | ✘ | red | the check failed, or an orphan container |
   | - | grey | skipped (`ignore`, or not a version tag) |
 
-  The worst state wins, so an image with an update and vulnerabilities is
-  red. Colors are used on a terminal only; `--no-color` or `NO_COLOR=1` turns
+  Vulnerabilities don't change these marks: images with known
+  vulnerabilities get a red ✘ in the vulnerability summary below the table. Colors are used on a terminal only; `--no-color` or `NO_COLOR=1` turns
   them off, `--color` forces them on (for `less -R` or a cron mail viewer).
   Where the output can't show these symbols, `OK`, `UP`, `!!`, `XX` and `--`
   are used instead.

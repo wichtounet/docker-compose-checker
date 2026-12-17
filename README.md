@@ -24,7 +24,7 @@ besides Docker.
 ## Usage
 
 ```sh
-python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-color]
+python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-color] [--email | --email-always]
 ```
 
 - With no file, it uses the first of `compose.yaml`, `compose.yml`,
@@ -63,6 +63,9 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-securi
   [Release notes](#release-notes). `--no-release-notes` turns this off, and
   `--release-notes-excerpt [LINES]` adds the first changes of each note
   (3 by default), without headings, dates or links.
+- `--email` also sends the report by email when there is something to act
+  on, and `--email-always` sends it every time, see
+  [Email reports](#email-reports).
 
 `${VAR}` references in image names are resolved from a `.env` file next to
 the compose file and from the environment. Credentials from
@@ -78,6 +81,7 @@ rate limits.
 | 2 | Errors only, no updates found |
 | 3 | Known vulnerabilities found |
 | 4 | The running containers differ from the compose file |
+| 5 | The email report could not be sent (`--email`) |
 
 When several apply, the first of 3, 4, 1, 2 wins.
 
@@ -295,3 +299,86 @@ hold:
 
 Versions are compared by their numbers only, so `v2` and `2` are the same.
 Wildcards can't be combined with an operator.
+
+## Email reports
+
+With `--email`, the checker sends the text report (the table, the
+vulnerability and drift summaries and the release notes, without colors) by
+email when there is something to act on: an update, a known vulnerability,
+drift, or an image that could not be checked. When everything is up to date,
+no email is sent; `--email-always` sends one anyway, which is handy to test the
+setup. The report is still printed as usual.
+
+Python's standard `smtplib` sends it, so any SMTP server works, such as
+Mailgun's. The settings come from the environment, so the password is never on
+the command line or in the repository:
+
+| Variable | Meaning |
+|----------|---------|
+| `SMTP_HOST` | The SMTP server, e.g. `smtp.eu.mailgun.org` (Mailgun EU) or `smtp.mailgun.org` (US) |
+| `SMTP_PORT` | `587` (default) uses STARTTLS, `465` TLS from the start |
+| `SMTP_USER`, `SMTP_PASSWORD` | The login, e.g. Mailgun's SMTP credentials (`postmaster@mg.example.com`) |
+| `EMAIL_FROM` | The sender, e.g. `Compose updates <compose-updates@mg.example.com>`; with Mailgun, an address on your sending domain |
+| `EMAIL_TO` | The recipients, comma-separated |
+
+The connection is always encrypted and the server certificate verified. The
+subject sums up what was found, e.g.
+`[myhost] compose updates: 2 updates, 1 vulnerable image, 1 drifted service`.
+If the email can't be sent, the checker prints why and exits with 5.
+
+To try it by hand:
+
+```sh
+set -a; . /etc/compose-updates.env; set +a
+python compose_updates.py /opt/docker/docker-compose.yml --email-always
+```
+
+## Running it on a schedule with systemd
+
+[`contrib/systemd`](contrib/systemd) has a service and a timer that run the
+check every morning and email the report. These steps are for Gentoo with
+systemd; adjust the paths to where your compose file and this repository are.
+
+1. Install the dependency and the checker:
+
+   ```sh
+   emerge --ask dev-python/pyyaml
+   git clone https://github.com/wichtounet/docker-compose-checker /opt/docker-compose-checker
+   ```
+
+2. Put the SMTP settings in a file only root can read:
+
+   ```sh
+   cp /opt/docker-compose-checker/contrib/systemd/compose-updates.env.example /etc/compose-updates.env
+   chown root:root /etc/compose-updates.env
+   chmod 600 /etc/compose-updates.env
+   nano /etc/compose-updates.env
+   ```
+
+3. Install the units, and set `WorkingDirectory` and the compose file path in
+   `ExecStart` to yours:
+
+   ```sh
+   cp /opt/docker-compose-checker/contrib/systemd/compose-updates.{service,timer} /etc/systemd/system/
+   nano /etc/systemd/system/compose-updates.service
+   systemctl daemon-reload
+   ```
+
+4. Run it once, then turn the timer on:
+
+   ```sh
+   systemctl start compose-updates.service   # waits until the check is done
+   journalctl -u compose-updates.service -e  # the full output, including progress
+   systemctl enable --now compose-updates.timer
+   systemctl list-timers compose-updates.timer
+   ```
+
+The service runs as root, because the drift check and the `docker exec` into
+the `trivy` container need the Docker daemon (a user in the `docker` group
+works too, and is root-equivalent anyway). The exit codes 1 to 4 are reports,
+not failures, so the unit lists them in `SuccessExitStatus=`: the unit only
+shows as failed when the checker crashes or the email can't be sent (5), which
+`systemctl --failed` and any `OnFailure=` handler you have will then pick up.
+Change the schedule with `OnCalendar=` in the timer, e.g. `Mon *-*-* 07:00:00`
+for weekly. With `Persistent=true`, a run missed while the machine was off
+happens at the next boot.

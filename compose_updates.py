@@ -30,17 +30,22 @@ org.opencontainers.image.source label or by `x-release-notes: <URL>` on the
 service (set GITHUB_TOKEN for a higher API rate limit). --no-release-notes
 turns this off.
 
+With --email, the report is also sent by email through an SMTP server (such as
+Mailgun's) when there is something to act on: see "Email reports" in the README.
+
 Usage:
     python compose_updates.py [docker-compose.yml ...] [--json] [--all]
                               [--no-security] [--trivy-container NAME | --no-trivy-container]
                               [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest]
                               [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-color]
+                              [--email | --email-always]
 
 With no file, it uses a compose file in the current directory, else
 ~/docker-compose.yml.
 
 Exit codes: 0 = everything up to date, 1 = updates available, 2 = errors only,
-3 = known vulnerabilities found, 4 = the running containers differ from the file.
+3 = known vulnerabilities found, 4 = the running containers differ from the file,
+5 = the email report could not be sent.
 Requires PyYAML (pip install pyyaml). The security scan runs Trivy inside the
 running container named "trivy" (a compose service, see the README). With
 --no-trivy-container, it uses Trivy if it is installed, else runs it with
@@ -51,12 +56,20 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import io
 import json
 import os
 import re
 import shutil
+import smtplib
+import socket
+import ssl
 import subprocess
 import sys
+from datetime import datetime
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1201,6 +1214,115 @@ def drift_progress(r: Result) -> str:
     return text + (f"; {r.drift_note}" if r.drift_note else "")
 
 
+# ---------------------------------------------------------------- email
+#
+# With --email, the text report is sent through an SMTP server when there is
+# something to act on (updates, vulnerabilities, drift or errors). The server
+# and the addresses come from environment variables, so the password stays out
+# of the command line and of the repository; under systemd, put them in an
+# EnvironmentFile readable by root only.
+
+EMAIL_VARS = ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD", "EMAIL_FROM", "EMAIL_TO")
+EMAIL_FAILED = 5
+WARNINGS: list[str] = []
+
+
+def warn(text: str) -> None:
+    """Print a warning, and keep it for the email report."""
+    WARNINGS.append(text)
+    print(f"warning: {text}", file=sys.stderr)
+
+
+@dataclass
+class SmtpConfig:
+    host: str
+    port: int
+    user: str | None
+    password: str | None
+    sender: str
+    recipients: list[str]
+
+    @classmethod
+    def from_env(cls, env=os.environ) -> SmtpConfig:
+        missing = [v for v in ("SMTP_HOST", "EMAIL_FROM", "EMAIL_TO") if not env.get(v)]
+        if missing:
+            raise ValueError(f"set {', '.join(missing)} in the environment")
+        try:
+            port = int(env.get("SMTP_PORT") or 587)
+        except ValueError:
+            raise ValueError(f"SMTP_PORT is not a number: {env['SMTP_PORT']!r}") from None
+        user, password = env.get("SMTP_USER") or None, env.get("SMTP_PASSWORD") or None
+        if bool(user) != bool(password):
+            raise ValueError("set both SMTP_USER and SMTP_PASSWORD, or neither")
+        recipients = [a.strip() for a in re.split(r"[,;]", env["EMAIL_TO"]) if a.strip()]
+        return cls(env["SMTP_HOST"], port, user, password, env["EMAIL_FROM"], recipients)
+
+
+class _Utf8Buffer(io.StringIO):
+    encoding = "utf-8"  # so the report keeps its unicode marks
+
+
+def render_report(results: list[Result], show_all: bool, security: bool, drift: bool,
+                  drift_skipped: list[str]) -> str:
+    """The text report, as printed on stdout, without colors."""
+    global OUT
+    buf, saved = _Utf8Buffer(), OUT
+    OUT = Style(buf, color=False)
+    try:
+        with contextlib.redirect_stdout(buf):
+            print_table(results, show_all, security=security)
+            print_release_notes(results)
+            if drift:
+                print_drift_summary(results, drift_skipped)
+    finally:
+        OUT = saved
+    return buf.getvalue()
+
+
+def email_subject(results: list[Result], host: str) -> str:
+    parts = []
+    counts = (
+        (sum(r.status == "update" for r in results), "update", "updates"),
+        (sum(is_vulnerable(r) for r in results), "vulnerable image", "vulnerable images"),
+        (sum(bool(r.drift) for r in results), "drifted service", "drifted services"),
+        (sum(r.status == "error" for r in results), "error", "errors"),
+    )
+    for n, one, many in counts:
+        if n:
+            parts.append(f"{n} {one if n == 1 else many}")
+    return f"[{host}] compose updates: {', '.join(parts) or 'all up to date'}"
+
+
+def email_body(report: str, files: list[Path], host: str) -> str:
+    when = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    head = [f"Compose update check on {host}, {when}",
+            "Files: " + ", ".join(str(f.resolve()) for f in files), ""]
+    if WARNINGS:
+        head += [f"warning: {w}" for w in WARNINGS] + [""]
+    return "\n".join(head) + "\n" + report
+
+
+def send_email(cfg: SmtpConfig, subject: str, body: str) -> None:
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = cfg.sender
+    msg["To"] = ", ".join(cfg.recipients)
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=cfg.sender.rpartition("@")[2].strip("> ") or None)
+    msg.set_content(body)
+    context = ssl.create_default_context()
+    if cfg.port == 465:  # implicit TLS
+        smtp = smtplib.SMTP_SSL(cfg.host, cfg.port, timeout=TIMEOUT, context=context)
+    else:  # 587, 25, 2525: STARTTLS, required so the password is never sent in clear
+        smtp = smtplib.SMTP(cfg.host, cfg.port, timeout=TIMEOUT)
+    with smtp:
+        if cfg.port != 465:
+            smtp.starttls(context=context)
+        if cfg.user:
+            smtp.login(cfg.user, cfg.password)
+        smtp.send_message(msg)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("files", nargs="*", default=None, help="compose files (default: a compose file in the current directory, else ~/docker-compose.yml)")
@@ -1227,7 +1349,22 @@ def main(argv: list[str] | None = None) -> int:
                     help="also print the first LINES changes of each release note, without headings or links (default when given: 3)")
     ap.add_argument("--color", action=argparse.BooleanOptionalAction, default=None,
                     help="color the status marks (default: on a terminal, unless NO_COLOR is set)")
+    mail = ap.add_mutually_exclusive_group()
+    mail.add_argument("--email", action="store_true",
+                      help="also email the report when there is something to act on (updates, vulnerabilities, "
+                           "drift, errors); the server and addresses are read from SMTP_HOST, SMTP_PORT, "
+                           "SMTP_USER, SMTP_PASSWORD, EMAIL_FROM and EMAIL_TO")
+    mail.add_argument("--email-always", action="store_true",
+                      help="like --email, but send the report even when everything is up to date")
     args = ap.parse_args(argv)
+    smtp_cfg = None
+    if args.email or args.email_always:
+        if args.json:
+            ap.error("--email sends the text report and can't be combined with --json")
+        try:
+            smtp_cfg = SmtpConfig.from_env()
+        except ValueError as e:
+            ap.error(f"--email: {e}")
     global OUT, ERR
     OUT, ERR = Style(sys.stdout, args.color), Style(sys.stderr, args.color)
 
@@ -1243,8 +1380,8 @@ def main(argv: list[str] | None = None) -> int:
             docker = None
             if args.drift:
                 ap.error(f"--drift needs access to Docker: {e}")
-            print(f"warning: skipping the drift check, Docker is not reachable ({e}); "
-                  "pass --no-drift to hide this warning", file=sys.stderr)
+            warn(f"skipping the drift check, Docker is not reachable ({e}); "
+                 "pass --no-drift to hide this warning")
 
     scanner = None
     if args.security is not False:
@@ -1265,8 +1402,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.security:
             ap.error(f"--security needs Trivy or Docker: {install}")
         else:
-            print(f"warning: neither Trivy nor Docker found, skipping the security scan ({install}, "
-                  "or pass --no-security to hide this warning)", file=sys.stderr)
+            warn(f"neither Trivy nor Docker found, skipping the security scan ({install}, "
+                 "or pass --no-security to hide this warning)")
 
     files = [Path(f) for f in args.files] if args.files else [
         p for p in (*map(Path, DEFAULT_FILES), HOME_DEFAULT.expanduser()) if p.is_file()
@@ -1322,6 +1459,21 @@ def main(argv: list[str] | None = None) -> int:
         if docker:
             print_drift_summary(results, drift_skipped)
 
+    code = exit_code(results)
+    if smtp_cfg and (code or args.email_always):
+        host = socket.gethostname()
+        report = render_report(results, args.all, bool(scanner), bool(docker), drift_skipped)
+        try:
+            send_email(smtp_cfg, email_subject(results, host), email_body(report, files, host))
+        except (OSError, smtplib.SMTPException) as e:
+            print(f"error: could not send the email report through {smtp_cfg.host}:{smtp_cfg.port}: {e}",
+                  file=sys.stderr)
+            return EMAIL_FAILED
+        print(f"Report emailed to {', '.join(smtp_cfg.recipients)}", file=sys.stderr)
+    return code
+
+
+def exit_code(results: list[Result]) -> int:
     if any(is_vulnerable(r) for r in results):
         return 3
     if any(r.drift for r in results):

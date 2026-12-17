@@ -1,0 +1,24 @@
+# Runs the checker once and emails the report when there is something to act on.
+# Install: see "Running it on a schedule with systemd" in the README.
+[Unit]
+Description=Check docker-compose images for updates, vulnerabilities and drift
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, EMAIL_FROM, EMAIL_TO (chmod 600)
+EnvironmentFile=/etc/compose-updates.env
+# The directory of your compose file: .env is read from there, and the drift
+# check finds the containers by the project name Docker Compose derives from it.
+WorkingDirectory=/opt/docker
+ExecStart=/usr/bin/python3 /opt/docker-compose-checker/compose_updates.py /opt/docker/docker-compose.yml --email
+# 1 = updates, 2 = errors only, 3 = vulnerabilities, 4 = drift: these are
+# reports, and the email carries them. Only a crash or 5 (the email could not
+# be sent) marks the unit failed.
+SuccessExitStatus=1 2 3 4
+# Root (or the docker group, which is root-equivalent) is needed for the drift
+# check and for docker exec into the trivy container.
+User=root
+Nice=10
+IOSchedulingClass=idle

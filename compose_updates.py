@@ -394,6 +394,7 @@ class Result:
     status: str            # up-to-date | update | skipped | error
     newest: str | None = None
     same_major: str | None = None
+    newer: list[str] = field(default_factory=list)  # all newer tags allowed, oldest first
     note: str = ""
     constraint: str | None = None
     vulns: VulnReport | None = None        # current tag, when scanned
@@ -435,7 +436,7 @@ def check(service: str, image_str: str, reg: Registry, constraint: str | None = 
     newest = newer[-1]
     same_major = [v for v in newer if v.nums[0] == current.nums[0]]
     return Result(service, image_str, image.tag, "update", newest=newest.tag,
-                  same_major=same_major[-1].tag if same_major else None)
+                  same_major=same_major[-1].tag if same_major else None, newer=[v.tag for v in newer])
 
 # ---------------------------------------------------------------- security
 #
@@ -764,6 +765,38 @@ _GITHUB_REPO = re.compile(r"^(?:https?://|git@|ssh://git@|git://)?(?:www\.)?gith
 _RELEASE_VERSION = re.compile(r"(?<![\d.])v?(\d+(?:\.\d+)*)")
 MAX_RELEASES_SHOWN = 10
 
+# Where the projects publish their notes, for images that have no source label
+# or, like the Docker official images, one that points at their Dockerfiles.
+# {version} makes one link per version, from the image's newer tags.
+KNOWN_SOURCES = {
+    "library/postgres": "https://www.postgresql.org/docs/release/{version}/",
+    "library/php": "https://www.php.net/ChangeLog-{major}.php#{version}",
+    "library/redis": "https://github.com/redis/redis",
+    "library/valkey": "https://github.com/valkey-io/valkey",
+    "library/influxdb": "https://github.com/influxdata/influxdb",
+    "library/telegraf": "https://github.com/influxdata/telegraf",
+    "library/chronograf": "https://github.com/influxdata/chronograf",
+    "library/kapacitor": "https://github.com/influxdata/kapacitor",
+    "library/nginx": "https://github.com/nginx/nginx",
+    "library/traefik": "https://github.com/traefik/traefik",
+    "library/caddy": "https://github.com/caddyserver/caddy",
+    "library/node": "https://github.com/nodejs/node",
+    "library/rabbitmq": "https://github.com/rabbitmq/rabbitmq-server",
+    "library/nextcloud": "https://github.com/nextcloud/server",
+    "library/ghost": "https://github.com/TryGhost/Ghost",
+    "library/registry": "https://github.com/distribution/distribution",
+    "library/elasticsearch": "https://github.com/elastic/elasticsearch",
+    "library/kibana": "https://github.com/elastic/kibana",
+    "library/logstash": "https://github.com/elastic/logstash",
+    "library/eclipse-mosquitto": "https://github.com/eclipse-mosquitto/mosquitto",
+    "grafana/loki": "https://github.com/grafana/loki",
+    "grafana/promtail": "https://github.com/grafana/loki",
+    "prom/prometheus": "https://github.com/prometheus/prometheus",
+    "prom/alertmanager": "https://github.com/prometheus/alertmanager",
+    "prom/node-exporter": "https://github.com/prometheus/node_exporter",
+    "prom/blackbox-exporter": "https://github.com/prometheus/blackbox_exporter",
+}
+
 
 @dataclass
 class Release:
@@ -789,9 +822,13 @@ def source_from_labels(labels: dict[str, str]) -> str | None:
 
 
 def release_version(tag: str) -> tuple[int, ...] | None:
-    """The version numbers in a release tag: "v1.8.10", "influxdb-v2.7.1", "release-3.2"."""
-    m = _RELEASE_VERSION.search(tag)
-    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+    """The version numbers in a release tag: "v1.8.10", "influxdb-v2.7.1", "n8n@1.2.3", "release-3.2".
+
+    The last dotted number wins, so digits in a project name ("n8n", "k3s") are not taken for it."""
+    found = [m.group(1) for m in _RELEASE_VERSION.finditer(tag)]
+    dotted = [f for f in found if "." in f]
+    pick = (dotted or found or [None])[-1]
+    return tuple(int(x) for x in pick.split(".")) if pick else None
 
 
 def in_range(nums: tuple[int, ...], current: tuple[int, ...], newest: tuple[int, ...]) -> bool:
@@ -843,14 +880,67 @@ class GitHub:
         if self.blocked:
             raise RuntimeError(self.blocked)
         out: list[dict] = []
-        for page in range(1, 6):
+        for page in range(1, 11):
             batch = self._get(f"{GITHUB_API}/repos/{owner}/{repo}/releases?per_page=100&page={page}")
             out += [rel for rel in batch if not rel.get("draft")]
-            versions = [release_version(rel.get("tag_name") or "") for rel in batch]
-            if len(batch) < 100 or any(v and _cmp(v[:len(since)], since) <= 0 for v in versions):
+            # Patch releases of older lines are mixed in, so stop only once a whole page is older.
+            versions = [v for v in (release_version(rel.get("tag_name") or "") for rel in batch) if v]
+            if len(batch) < 100 or (versions and all(_cmp(v[:len(since)], since) <= 0 for v in versions)):
                 break
         self.cache[key] = out
         return out
+
+    def tags(self, owner: str, repo: str) -> list[str]:
+        """Git tag names, for a compare link when a project publishes no releases."""
+        key = (owner.lower(), repo.lower(), "tags")
+        if key not in self.cache:
+            if self.blocked:
+                raise RuntimeError(self.blocked)
+            names: list[str] = []
+            for page in range(1, 4):
+                batch = self._get(f"{GITHUB_API}/repos/{owner}/{repo}/tags?per_page=100&page={page}")
+                names += [t["name"] for t in batch]
+                if len(batch) < 100:
+                    break
+            self.cache[key] = names
+        return self.cache[key]
+
+
+def numbers(v: Version) -> str:
+    return ".".join(map(str, v.nums))
+
+
+def template_notes(r: Result, template: str) -> None:
+    """One link per newer version, from a URL with {version} or {major} in it."""
+    seen = set()
+    for tag in reversed(r.newer):
+        v = parse_version(tag)
+        if not v or numbers(v) in seen:
+            continue
+        seen.add(numbers(v))
+        r.release_notes.append(Release(numbers(v), numbers(v), template.format(version=numbers(v), major=v.nums[0])))
+
+
+def find_source(r: Result, override: str | None, reg: Registry) -> str | None:
+    if override:
+        return override
+    image = parse_image(r.image)
+    known = KNOWN_SOURCES.get(image.repository) if image.registry == DOCKER_HUB else None
+    if known:
+        return known
+    labelled = None
+    for tag in dict.fromkeys((r.newest, r.current)):  # the update's label, else the current one's
+        labelled = source_from_labels(reg.labels(ImageRef(image.original, image.registry, image.repository, tag)))
+        if labelled:
+            break
+    repo = github_repo(labelled or "")
+    if repo and repo[0].lower() == "docker-library":
+        # Official images point at their Dockerfiles, whose repository has no releases.
+        r.release_notes_note = "official image, release notes unknown"
+        return None
+    if not labelled:
+        r.release_notes_note = "the image doesn't say where its source is"
+    return labelled
 
 
 def add_release_notes(r: Result, override: str | None, reg: Registry, gh: GitHub, excerpt_lines: int = 0) -> None:
@@ -860,25 +950,15 @@ def add_release_notes(r: Result, override: str | None, reg: Registry, gh: GitHub
     if override and override.lower() in NOTES_OFF:
         return
     try:
-        if override:
-            r.source = override
-        else:
-            image = parse_image(r.image)
-            for tag in dict.fromkeys((r.newest, r.current)):  # the update's label, else the current one's
-                r.source = source_from_labels(reg.labels(ImageRef(image.original, image.registry, image.repository, tag)))
-                if r.source:
-                    break
+        r.source = find_source(r, override, reg)
         if not r.source:
-            r.release_notes_note = (f"no source label on the image; add `{NOTES_KEY}: <repository URL>` "
-                                    "to the service")
+            r.release_notes_note += f" (set `{NOTES_KEY}: <URL>` on the service)"
+            return
+        if "{" in r.source:
+            template_notes(r, r.source)
+            r.source = r.source.split("{")[0]
             return
         repo = github_repo(r.source)
-        if not override and repo and repo[0].lower() == "docker-library":
-            # Official images point at their Dockerfiles, whose repository has no releases.
-            r.release_notes_note = (f"the image's source is its Dockerfile repository ({r.source}); add "
-                                    f"`{NOTES_KEY}: <repository URL>` to the service for the project's notes")
-            r.source = None
-            return
         if not repo:
             return  # not GitHub: the URL itself is where to look
         r.source = f"https://github.com/{repo[0]}/{repo[1]}"
@@ -902,9 +982,26 @@ def add_release_notes(r: Result, override: str | None, reg: Registry, gh: GitHub
                                        (rel.get("published_at") or "")[:10], excerpt(rel.get("body"), excerpt_lines)))
     r.release_notes.sort(key=lambda rel: release_version(rel.tag), reverse=True)
     if not r.release_notes:
-        r.release_notes_note = (f"no GitHub release between {r.current} and {r.newest}; "
-                                f"see {r.source}/releases" if releases else
-                                f"the repository has no GitHub releases; see {r.source}/tags")
+        r.release_notes_note = compare_link(r, gh, *repo, current, newest) or (
+            f"no release notes on GitHub between {r.current} and {r.newest}, see {r.source}/releases")
+
+
+def compare_link(r: Result, gh: GitHub, owner: str, repo: str, current: Version, newest: Version) -> str | None:
+    """For a project with tags but no releases: the commits between the two versions."""
+    try:
+        tags = gh.tags(owner, repo)
+    except Exception:  # noqa: BLE001
+        return None
+
+    def find(v: Version, like: str = "") -> str | None:
+        exact = [t for t in tags if release_version(t) and _cmp(release_version(t), v.nums) == 0]
+        prefix = re.split(r"\d", like, maxsplit=1)[0]
+        return min(exact, key=lambda t: (not t.startswith(prefix), len(t))) if exact else None
+    old = find(current)
+    new = find(newest, old or "")
+    if old and new:
+        return f"no release notes on GitHub, changes: {r.source}/compare/{old}...{new}"
+    return None
 
 # ---------------------------------------------------------------- output
 #

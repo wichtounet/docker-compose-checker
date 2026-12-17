@@ -212,46 +212,59 @@ tag in use and the suggested tag, newest first, with a link to each:
 
 ```
 Release notes:
-  ↑ grafana 11.0.0 -> 13.4.0: 42 releases (https://github.com/grafana/grafana)
-      v13.4.0  2026-11-25  https://github.com/grafana/grafana/releases/tag/v13.4.0
-      v13.3.2  2026-11-04  https://github.com/grafana/grafana/releases/tag/v13.3.2
+  ↑ n8n_web 2.50.12 -> 3.7.1: 23 releases (https://github.com/n8n-io/n8n)
+      n8n@3.7.1    2026-12-10  https://github.com/n8n-io/n8n/releases/tag/n8n@3.7.1
+      n8n@3.7.0    2026-12-03  https://github.com/n8n-io/n8n/releases/tag/n8n@3.7.0
       ...
-      ... and 32 older, see https://github.com/grafana/grafana/releases
-  ↑ postgres 16.1 -> 19.0: the image's source is its Dockerfile repository (...); add `x-release-notes: <repository URL>` to the service for the project's notes
+      ... and 13 older, see https://github.com/n8n-io/n8n/releases
+  ↑ tt_rss_db2 18.7-alpine -> 19.0-alpine: 1 release (https://www.postgresql.org/docs/release/)
+      19.0  https://www.postgresql.org/docs/release/19.0/
 ```
 
-The project's repository comes from the image's
-`org.opencontainers.image.source` label, read from the registry without
-pulling the image (two manifest requests and a small config download per
-updated image; on Docker Hub the manifest requests count towards the pull
-limit, so a `docker login` helps). Releases are then listed from the GitHub
-API. Tags are matched by their version numbers, so `v1.9.0` or
-`influxdb-v1.9.0` releases match a `1.9.0` image, and pre-releases are left
-out unless you are on one. On a short tag such as `7.4`, every `7.4.x` counts
-as already in use.
+The project's repository is found, in this order:
 
-Images without that label, and the Docker official images (`postgres`,
-`redis`, `influxdb`, ...), whose label points at their Dockerfiles, need the
-repository in the compose file:
+1. `x-release-notes` on the service in the compose file (see below).
+2. A built-in list for images that don't say where their source is, such as
+   `grafana/loki` or `prom/prometheus`, and for the Docker official images
+   (`postgres`, `redis`, `influxdb`, `nginx`, ...), whose label points at
+   their Dockerfiles rather than the project.
+3. The image's `org.opencontainers.image.source` label, read from the
+   registry without pulling the image (two manifest requests and a small
+   config download per updated image; on Docker Hub the manifest requests
+   count towards the pull limit, so a `docker login` helps).
+
+Releases are then listed from the GitHub API. Tags are matched by their
+version numbers, so `v1.9.0`, `influxdb-v1.9.0` or `n8n@1.9.0` releases match
+a `1.9.0` image, and pre-releases are left out unless you are on one. On a
+short tag such as `7.4`, every `7.4.x` counts as already in use. A project
+that tags its versions but publishes no GitHub releases gets a link to the
+commits between the two tags instead.
+
+To set or override the source, or turn the notes off for a service:
 
 ```yaml
 services:
   influxdb:
     image: influxdb:1.8.10
     x-release-notes: https://github.com/influxdata/influxdb
+  myapp:
+    image: example/myapp:2.3.1
+    # Not on GitHub: {version} gives one link per newer version, {major} its major number
+    x-release-notes: https://example.com/myapp/changelog/{version}
   redis:
     image: redis:7.2.0
     x-release-notes: none    # no release notes for this one
 ```
 
-A label works too: `update-checker.release-notes: <URL>`. A URL that is not
-on GitHub, such as a changelog page, is shown as is.
+A label works too: `update-checker.release-notes: <URL>`. Any other URL that
+is not on GitHub, such as a changelog page, is shown as is.
 
-The GitHub API allows 60 requests an hour without a token, one per
-repository here. For more, set `GITHUB_TOKEN` (or `GH_TOKEN`) to a token with
+The GitHub API allows 60 requests an hour without a token, about one
+per repository here. For more, set `GITHUB_TOKEN` (or `GH_TOKEN`) to a token with
 no scopes, e.g. a fine-grained token with public repositories read-only.
 
-In `--json` output each result has `source`, a `release_notes` list (`tag`,
+In `--json` output each result has `newer` (every newer tag allowed),
+`source`, a `release_notes` list (`tag`,
 `name`, `url`, `published`, `excerpt`) and a `release_notes_note` when they
 could not be found.
 

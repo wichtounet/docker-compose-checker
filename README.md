@@ -24,7 +24,7 @@ besides Docker.
 ## Usage
 
 ```sh
-python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-color]
+python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-color]
 ```
 
 - With no file, it uses the first of `compose.yaml`, `compose.yml`,
@@ -59,6 +59,10 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-securi
 - The running containers are compared with the compose file, see
   [Drift check](#drift-check). `--no-drift` turns this off, and
   `--no-registry-digest` skips its registry lookups.
+- Images with an update get the list of releases since the tag in use, see
+  [Release notes](#release-notes). `--no-release-notes` turns this off, and
+  `--release-notes-excerpt [LINES]` adds the first changes of each note
+  (3 by default), without headings, dates or links.
 
 `${VAR}` references in image names are resolved from a `.env` file next to
 the compose file and from the environment. Credentials from
@@ -200,6 +204,69 @@ nothing to compare with and are left out.
 In `--json` output each result has a `drift` list (empty when the service
 matches) and a `drift_note` for lookups that failed. Containers of removed
 services appear as results with status `orphan`.
+
+## Release notes
+
+For every image with an update, the checker lists the releases between the
+tag in use and the suggested tag, newest first, with a link to each:
+
+```
+Release notes:
+  ↑ n8n_web 2.50.12 -> 3.7.1: 23 releases (https://github.com/n8n-io/n8n)
+      n8n@3.7.1    2026-12-10  https://github.com/n8n-io/n8n/releases/tag/n8n@3.7.1
+      n8n@3.7.0    2026-12-03  https://github.com/n8n-io/n8n/releases/tag/n8n@3.7.0
+      ...
+      ... and 13 older, see https://github.com/n8n-io/n8n/releases
+  ↑ tt_rss_db2 18.7-alpine -> 19.0-alpine: 1 release (https://www.postgresql.org/docs/release/)
+      19.0  https://www.postgresql.org/docs/release/19.0/
+```
+
+The project's repository is found, in this order:
+
+1. `x-release-notes` on the service in the compose file (see below).
+2. A built-in list for images that don't say where their source is, such as
+   `grafana/loki` or `prom/prometheus`, and for the Docker official images
+   (`postgres`, `redis`, `influxdb`, `nginx`, ...), whose label points at
+   their Dockerfiles rather than the project.
+3. The image's `org.opencontainers.image.source` label, read from the
+   registry without pulling the image (two manifest requests and a small
+   config download per updated image; on Docker Hub the manifest requests
+   count towards the pull limit, so a `docker login` helps).
+
+Releases are then listed from the GitHub API. Tags are matched by their
+version numbers, so `v1.9.0`, `influxdb-v1.9.0` or `n8n@1.9.0` releases match
+a `1.9.0` image, and pre-releases are left out unless you are on one. On a
+short tag such as `7.4`, every `7.4.x` counts as already in use. A project
+that tags its versions but publishes no GitHub releases gets a link to the
+commits between the two tags instead.
+
+To set or override the source, or turn the notes off for a service:
+
+```yaml
+services:
+  influxdb:
+    image: influxdb:1.8.10
+    x-release-notes: https://github.com/influxdata/influxdb
+  myapp:
+    image: example/myapp:2.3.1
+    # Not on GitHub: {version} gives one link per newer version, {major} its major number
+    x-release-notes: https://example.com/myapp/changelog/{version}
+  redis:
+    image: redis:7.2.0
+    x-release-notes: none    # no release notes for this one
+```
+
+A label works too: `update-checker.release-notes: <URL>`. Any other URL that
+is not on GitHub, such as a changelog page, is shown as is.
+
+The GitHub API allows 60 requests an hour without a token, about one
+per repository here. For more, set `GITHUB_TOKEN` (or `GH_TOKEN`) to a token with
+no scopes, e.g. a fine-grained token with public repositories read-only.
+
+In `--json` output each result has `newer` (every newer tag allowed),
+`source`, a `release_notes` list (`tag`,
+`name`, `url`, `published`, `excerpt`) and a `release_notes_note` when they
+could not be found.
 
 ## Version constraints
 

@@ -61,8 +61,8 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-securi
   `--no-registry-digest` skips its registry lookups.
 - Images with an update get the list of releases since the tag in use, see
   [Release notes](#release-notes). `--no-release-notes` turns this off, and
-  `--release-notes-excerpt [LINES]` adds the first lines of each note
-  (3 by default).
+  `--release-notes-excerpt [LINES]` adds the first changes of each note
+  (3 by default), without headings, dates or links.
 
 `${VAR}` references in image names are resolved from a `.env` file next to
 the compose file and from the environment. Credentials from

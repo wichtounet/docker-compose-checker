@@ -837,11 +837,24 @@ def in_range(nums: tuple[int, ...], current: tuple[int, ...], newest: tuple[int,
     return _cmp(nums[:len(current)], current) > 0 and _cmp(nums[:len(newest)], newest) <= 0
 
 
+_MD_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_SKIP_LINE = re.compile(r"^(what'?s changed|changelog|release notes|full changelog\b.*|new contributors|"
+                        r"v?\d+(\.\d+)*( \(\d{4}-\d\d-\d\d\))?)[:.]?$", re.I)
+
+
 def excerpt(body: str | None, lines: int) -> list[str]:
+    """The first changes in a release note, without its headings, title, date or links."""
     out = []
     for line in (body or "").splitlines():
-        line = re.sub(r"<!--.*?-->", "", line).strip().lstrip("#").strip()
-        if not line or set(line) <= set("-=*_"):
+        line = re.sub(r"<!--.*?-->|<[^>]+>", "", line).strip()
+        if not line or line.startswith("#") or set(line) <= set("-=*_|: "):
+            continue  # headings ("## 3.7.11 (date)", "### Bug Fixes"), rules, table borders
+        line = _MD_LINK.sub(r"\1", line)                          # [text](url) -> text
+        line = re.sub(r"\s*\((#\d+|[0-9a-f]{7,40})\)", "", line)   # (#123) (abc1234) references
+        line = re.sub(r"\*\*|__|`", "", line)
+        line = re.sub(r"\s+by @[\w-]+(\[bot\])? in https?://\S+$", "", line)  # GitHub's generated notes
+        line = re.sub(r"^[*+-]\s+", "- ", line).strip()
+        if not line or _SKIP_LINE.match(line.lstrip("- ")) or line.startswith("- @"):
             continue
         out.append(line if len(line) <= 120 else line[:117] + "...")
         if len(out) >= lines:
@@ -1211,7 +1224,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--release-notes", action=argparse.BooleanOptionalAction, default=True,
                     help="list the releases between the tag in use and the update (default: on)")
     ap.add_argument("--release-notes-excerpt", metavar="LINES", type=int, nargs="?", const=3, default=0,
-                    help="also print the first LINES lines of each release note (default when given: 3)")
+                    help="also print the first LINES changes of each release note, without headings or links (default when given: 3)")
     ap.add_argument("--color", action=argparse.BooleanOptionalAction, default=None,
                     help="color the status marks (default: on a terminal, unless NO_COLOR is set)")
     args = ap.parse_args(argv)

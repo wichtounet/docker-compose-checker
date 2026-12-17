@@ -24,7 +24,7 @@ besides Docker.
 ## Usage
 
 ```sh
-python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-color]
+python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-color]
 ```
 
 - With no file, it uses the first of `compose.yaml`, `compose.yml`,
@@ -59,6 +59,10 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-securi
 - The running containers are compared with the compose file, see
   [Drift check](#drift-check). `--no-drift` turns this off, and
   `--no-registry-digest` skips its registry lookups.
+- Images with an update get the list of releases since the tag in use, see
+  [Release notes](#release-notes). `--no-release-notes` turns this off, and
+  `--release-notes-excerpt [LINES]` adds the first lines of each note
+  (3 by default).
 
 `${VAR}` references in image names are resolved from a `.env` file next to
 the compose file and from the environment. Credentials from
@@ -200,6 +204,56 @@ nothing to compare with and are left out.
 In `--json` output each result has a `drift` list (empty when the service
 matches) and a `drift_note` for lookups that failed. Containers of removed
 services appear as results with status `orphan`.
+
+## Release notes
+
+For every image with an update, the checker lists the releases between the
+tag in use and the suggested tag, newest first, with a link to each:
+
+```
+Release notes:
+  ↑ grafana 11.0.0 -> 13.4.0: 42 releases (https://github.com/grafana/grafana)
+      v13.4.0  2026-11-25  https://github.com/grafana/grafana/releases/tag/v13.4.0
+      v13.3.2  2026-11-04  https://github.com/grafana/grafana/releases/tag/v13.3.2
+      ...
+      ... and 32 older, see https://github.com/grafana/grafana/releases
+  ↑ postgres 16.1 -> 19.0: the image's source is its Dockerfile repository (...); add `x-release-notes: <repository URL>` to the service for the project's notes
+```
+
+The project's repository comes from the image's
+`org.opencontainers.image.source` label, read from the registry without
+pulling the image (two manifest requests and a small config download per
+updated image; on Docker Hub the manifest requests count towards the pull
+limit, so a `docker login` helps). Releases are then listed from the GitHub
+API. Tags are matched by their version numbers, so `v1.9.0` or
+`influxdb-v1.9.0` releases match a `1.9.0` image, and pre-releases are left
+out unless you are on one. On a short tag such as `7.4`, every `7.4.x` counts
+as already in use.
+
+Images without that label, and the Docker official images (`postgres`,
+`redis`, `influxdb`, ...), whose label points at their Dockerfiles, need the
+repository in the compose file:
+
+```yaml
+services:
+  influxdb:
+    image: influxdb:1.8.10
+    x-release-notes: https://github.com/influxdata/influxdb
+  redis:
+    image: redis:7.2.0
+    x-release-notes: none    # no release notes for this one
+```
+
+A label works too: `update-checker.release-notes: <URL>`. A URL that is not
+on GitHub, such as a changelog page, is shown as is.
+
+The GitHub API allows 60 requests an hour without a token, one per
+repository here. For more, set `GITHUB_TOKEN` (or `GH_TOKEN`) to a token with
+no scopes, e.g. a fine-grained token with public repositories read-only.
+
+In `--json` output each result has `source`, a `release_notes` list (`tag`,
+`name`, `url`, `published`, `excerpt`) and a `release_notes_note` when they
+could not be found.
 
 ## Version constraints
 

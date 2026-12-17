@@ -24,11 +24,17 @@ on an older pull of their tag than the file says, tags that changed on the
 registry since they were pulled, and containers of services no longer in the
 file. --no-drift turns this off.
 
+For each image with an update, the releases since the tag in use are listed
+with links, from the GitHub repository named by the image's
+org.opencontainers.image.source label or by `x-release-notes: <URL>` on the
+service (set GITHUB_TOKEN for a higher API rate limit). --no-release-notes
+turns this off.
+
 Usage:
     python compose_updates.py [docker-compose.yml ...] [--json] [--all]
                               [--no-security] [--trivy-container NAME | --no-trivy-container]
                               [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest]
-                              [--no-color]
+                              [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-color]
 
 With no file, it uses a compose file in the current directory, else
 ~/docker-compose.yml.
@@ -113,20 +119,44 @@ def service_constraint(svc: dict) -> str | None:
     """Constraint from the `x-update-constraint` key, or from the label of the same idea."""
     if svc.get(CONSTRAINT_KEY) is not None:
         return str(svc[CONSTRAINT_KEY])
-    labels = svc.get("labels") or {}
-    if isinstance(labels, list):  # ["key=value", ...] form
-        labels = dict(item.split("=", 1) for item in labels if "=" in item)
-    value = labels.get(CONSTRAINT_LABEL)
+    value = service_labels(svc).get(CONSTRAINT_LABEL)
     return str(value) if value is not None else None
 
 
-def images_from_compose(path: Path) -> list[tuple[str, str, str | None]]:
+NOTES_KEY = "x-release-notes"
+NOTES_LABEL = "update-checker.release-notes"
+
+
+def service_labels(svc: dict) -> dict:
+    labels = svc.get("labels") or {}
+    if isinstance(labels, list):  # ["key=value", ...] form
+        labels = dict(item.split("=", 1) for item in labels if "=" in item)
+    return labels
+
+
+def service_notes(svc: dict) -> str | None:
+    """Where the release notes are, from `x-release-notes` or its label: a URL, or "none"."""
+    value = svc.get(NOTES_KEY)
+    if value is None:
+        value = service_labels(svc).get(NOTES_LABEL)
+    return str(value).strip() if value is not None else None
+
+
+@dataclass
+class ServiceImage:
+    service: str
+    image: str
+    constraint: str | None = None
+    notes: str | None = None  # release notes override
+
+
+def images_from_compose(path: Path) -> list[ServiceImage]:
     data = yaml.safe_load(path.read_text()) or {}
     env = load_env(path)
     out = []
     for name, svc in (data.get("services") or {}).items():
         if isinstance(svc, dict) and isinstance(svc.get("image"), str):
-            out.append((name, interpolate(svc["image"], env), service_constraint(svc)))
+            out.append(ServiceImage(name, interpolate(svc["image"], env), service_constraint(svc), service_notes(svc)))
     return out
 
 # ---------------------------------------------------------------- image refs
@@ -198,7 +228,11 @@ class Registry:
         self.tokens: dict[tuple[str, str], str] = {}
 
     def _request(self, url: str, headers: dict[str, str], method: str = "GET"):
+        headers = dict(headers)
+        auth = headers.pop("Authorization", None)
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **headers}, method=method)
+        if auth:  # not sent on to a redirect, such as a blob storage URL that has its own signature
+            req.add_unredirected_header("Authorization", auth)
         return urllib.request.urlopen(req, timeout=TIMEOUT)
 
     def _token(self, image: ImageRef, challenge: str) -> str:
@@ -246,6 +280,32 @@ class Registry:
         if not digest:
             raise RuntimeError("registry did not return a digest")
         return digest
+
+    def _json(self, image: ImageRef, path: str, accept: str | None = None) -> dict:
+        url = f"https://{image.api_host}/v2/{image.repository}/{path}"
+        with self._get(image, url, {"Accept": accept} if accept else None) as resp:
+            return json.load(resp)
+
+    def labels(self, image: ImageRef) -> dict[str, str]:
+        """Labels and annotations of the image's tag, read from its manifest and config (no layers pulled).
+
+        For a multi-platform image, linux/amd64 is read, else the first real platform."""
+        found: dict[str, str] = {}
+        manifest = self._json(image, f"manifests/{image.tag}", MANIFEST_TYPES)
+        found.update(manifest.get("annotations") or {})
+        if "manifests" in manifest:  # an index: pick one platform
+            entries = [m for m in manifest["manifests"]
+                       if (m.get("platform") or {}).get("os") not in (None, "unknown")]
+            if not entries:
+                return found
+            entries.sort(key=lambda m: (m["platform"].get("os"), m["platform"].get("architecture")) != ("linux", "amd64"))
+            manifest = self._json(image, f"manifests/{entries[0]['digest']}", MANIFEST_TYPES)
+            found.update(manifest.get("annotations") or {})
+        digest = (manifest.get("config") or {}).get("digest")
+        if digest:
+            config = self._json(image, f"blobs/{digest}")
+            found.update((config.get("config") or {}).get("Labels") or {})
+        return found
 
     def list_tags(self, image: ImageRef) -> list[str]:
         base = f"https://{image.api_host}"
@@ -341,6 +401,9 @@ class Result:
     security_note: str = ""
     drift: list[str] = field(default_factory=list)  # how the running containers differ from the file
     drift_note: str = ""
+    source: str | None = None              # where the release notes come from (a repository or page URL)
+    release_notes: list[Release] = field(default_factory=list)  # releases after `current` up to `newest`
+    release_notes_note: str = ""
 
 
 def check(service: str, image_str: str, reg: Registry, constraint: str | None = None) -> Result:
@@ -683,6 +746,166 @@ def drift_fix(r: Result) -> str:
         return f"docker compose pull {r.service} && docker compose up -d {r.service}"
     return f"docker compose up -d {r.service}"
 
+# ---------------------------------------------------------------- release notes
+#
+# For each image with an update, the releases between the tag in use and the
+# suggested tag. The source repository comes from the compose file
+# (`x-release-notes: https://github.com/owner/repo`, or the label
+# `update-checker.release-notes`), else from the image's own
+# `org.opencontainers.image.source` label, read from the registry without
+# pulling the image. For a GitHub repository, its releases are listed from the
+# GitHub API (set GITHUB_TOKEN for a higher rate limit); any other URL is shown
+# as is.
+
+SOURCE_LABELS = ("org.opencontainers.image.source", "org.label-schema.vcs-url", "org.opencontainers.image.url")
+NOTES_OFF = ("none", "off", "false", "no", "ignore")
+GITHUB_API = "https://api.github.com"
+_GITHUB_REPO = re.compile(r"^(?:https?://|git@|ssh://git@|git://)?(?:www\.)?github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/#?].*)?$", re.I)
+_RELEASE_VERSION = re.compile(r"(?<![\d.])v?(\d+(?:\.\d+)*)")
+MAX_RELEASES_SHOWN = 10
+
+
+@dataclass
+class Release:
+    tag: str
+    name: str
+    url: str
+    published: str = ""
+    excerpt: list[str] = field(default_factory=list)
+
+
+def github_repo(url: str) -> tuple[str, str] | None:
+    m = _GITHUB_REPO.match(url.strip())
+    return (m.group(1), m.group(2)) if m else None
+
+
+def source_from_labels(labels: dict[str, str]) -> str | None:
+    for key in SOURCE_LABELS:
+        value = (labels.get(key) or "").strip()
+        # image.url is often a home page: only trust it when it points at a repository.
+        if value and (key != "org.opencontainers.image.url" or github_repo(value)):
+            return value
+    return None
+
+
+def release_version(tag: str) -> tuple[int, ...] | None:
+    """The version numbers in a release tag: "v1.8.10", "influxdb-v2.7.1", "release-3.2"."""
+    m = _RELEASE_VERSION.search(tag)
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def in_range(nums: tuple[int, ...], current: tuple[int, ...], newest: tuple[int, ...]) -> bool:
+    """After the tag in use and up to the suggested one. Tags may be shorter than release
+    versions: on tag 7.4 every 7.4.x is already in use, and update 8.0 brings every 8.0.x."""
+    return _cmp(nums[:len(current)], current) > 0 and _cmp(nums[:len(newest)], newest) <= 0
+
+
+def excerpt(body: str | None, lines: int) -> list[str]:
+    out = []
+    for line in (body or "").splitlines():
+        line = re.sub(r"<!--.*?-->", "", line).strip().lstrip("#").strip()
+        if not line or set(line) <= set("-=*_"):
+            continue
+        out.append(line if len(line) <= 120 else line[:117] + "...")
+        if len(out) >= lines:
+            break
+    return out
+
+
+class GitHub:
+    def __init__(self, token: str | None = None) -> None:
+        self.token = token if token is not None else (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
+        self.cache: dict[tuple[str, str], list[dict]] = {}
+        self.blocked = ""  # set once the rate limit is hit, so the rest is skipped quickly
+
+    def _get(self, url: str) -> list[dict]:
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json",
+                   "X-GitHub-Api-Version": "2022-11-28"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 429) and (e.headers.get("X-RateLimit-Remaining") == "0" or e.code == 429):
+                self.blocked = "GitHub API rate limit reached" + ("" if self.token else "; set GITHUB_TOKEN to raise it")
+                raise RuntimeError(self.blocked) from e
+            if e.code == 404:
+                raise RuntimeError("repository not found on GitHub") from e
+            raise RuntimeError(f"GitHub API error {e.code}") from e
+
+    def releases(self, owner: str, repo: str, since: tuple[int, ...]) -> list[dict]:
+        """Published releases, newest first, reading pages until they go back to `since`."""
+        key = (owner.lower(), repo.lower())
+        if key in self.cache:
+            return self.cache[key]
+        if self.blocked:
+            raise RuntimeError(self.blocked)
+        out: list[dict] = []
+        for page in range(1, 6):
+            batch = self._get(f"{GITHUB_API}/repos/{owner}/{repo}/releases?per_page=100&page={page}")
+            out += [rel for rel in batch if not rel.get("draft")]
+            versions = [release_version(rel.get("tag_name") or "") for rel in batch]
+            if len(batch) < 100 or any(v and _cmp(v[:len(since)], since) <= 0 for v in versions):
+                break
+        self.cache[key] = out
+        return out
+
+
+def add_release_notes(r: Result, override: str | None, reg: Registry, gh: GitHub, excerpt_lines: int = 0) -> None:
+    """Find the source of an image with an update, and the releases since the tag in use."""
+    if r.status != "update" or not r.newest:
+        return
+    if override and override.lower() in NOTES_OFF:
+        return
+    try:
+        if override:
+            r.source = override
+        else:
+            image = parse_image(r.image)
+            for tag in dict.fromkeys((r.newest, r.current)):  # the update's label, else the current one's
+                r.source = source_from_labels(reg.labels(ImageRef(image.original, image.registry, image.repository, tag)))
+                if r.source:
+                    break
+        if not r.source:
+            r.release_notes_note = (f"no source label on the image; add `{NOTES_KEY}: <repository URL>` "
+                                    "to the service")
+            return
+        repo = github_repo(r.source)
+        if not override and repo and repo[0].lower() == "docker-library":
+            # Official images point at their Dockerfiles, whose repository has no releases.
+            r.release_notes_note = (f"the image's source is its Dockerfile repository ({r.source}); add "
+                                    f"`{NOTES_KEY}: <repository URL>` to the service for the project's notes")
+            r.source = None
+            return
+        if not repo:
+            return  # not GitHub: the URL itself is where to look
+        r.source = f"https://github.com/{repo[0]}/{repo[1]}"
+        current, newest = parse_version(r.current), parse_version(r.newest)
+        releases = gh.releases(*repo, since=current.nums)
+    except Exception as e:  # noqa: BLE001
+        r.release_notes_note = f"release notes not found: {e}"
+        return
+    pre = is_prerelease(current)
+    seen = set()
+    for rel in releases:
+        nums = release_version(rel.get("tag_name") or "")
+        if not nums or not in_range(nums, current.nums, newest.nums) or nums in seen:
+            continue
+        if not pre and (rel.get("prerelease") or re.search(
+                r"(alpha|beta|rc|dev|pre|preview|nightly|snapshot)", rel.get("tag_name") or "", re.I)):
+            continue
+        seen.add(nums)
+        r.release_notes.append(Release(rel["tag_name"], (rel.get("name") or "").strip() or rel["tag_name"],
+                                       rel.get("html_url") or f"{r.source}/releases/tag/{rel['tag_name']}",
+                                       (rel.get("published_at") or "")[:10], excerpt(rel.get("body"), excerpt_lines)))
+    r.release_notes.sort(key=lambda rel: release_version(rel.tag), reverse=True)
+    if not r.release_notes:
+        r.release_notes_note = (f"no GitHub release between {r.current} and {r.newest}; "
+                                f"see {r.source}/releases" if releases else
+                                f"the repository has no GitHub releases; see {r.source}/tags")
+
 # ---------------------------------------------------------------- output
 #
 # Each image gets a mark so the state can be read at a glance: a green check
@@ -811,6 +1034,29 @@ def print_drift_summary(results: list[Result], skipped: list[str]) -> None:
         print(f"  {OUT.mark('bad' if r.status == 'orphan' else 'drift')}{r.service}: {'; '.join(r.drift)}  ->  {fix}")
 
 
+def print_release_notes(results: list[Result]) -> None:
+    rows = [r for r in results if r.release_notes or r.release_notes_note or (r.source and r.status == "update")]
+    if not rows:
+        return
+    print()
+    print("Release notes:")
+    for r in rows:
+        head = f"  {OUT.mark('update')}{r.service} {r.current} -> {r.newest}"
+        if not r.release_notes:
+            print(f"{head}: {r.release_notes_note or r.source}")
+            continue
+        n = len(r.release_notes)
+        print(f"{head}: {n} release{'s' if n > 1 else ''} ({r.source})")
+        width = max(len(rel.tag) for rel in r.release_notes[:MAX_RELEASES_SHOWN])
+        for rel in r.release_notes[:MAX_RELEASES_SHOWN]:
+            date = f"{rel.published}  " if rel.published else ""
+            print(f"      {rel.tag.ljust(width)}  {date}{rel.url}")
+            for line in rel.excerpt:
+                print(f"      {' ' * width}  | {line}")
+        if n > MAX_RELEASES_SHOWN:
+            print(f"      ... and {n - MAX_RELEASES_SHOWN} older, see {r.source}/releases")
+
+
 def progress_line(r: Result) -> str:
     if r.status == "update":
         line = f"update available -> {r.newest}"
@@ -831,6 +1077,13 @@ def security_progress(r: Result) -> str:
     if r.vulns_after is not None:
         text += f", {r.newest}: {r.vulns_after.short()}"
     return text
+
+
+def notes_progress(r: Result) -> str:
+    if r.release_notes:
+        n = len(r.release_notes)
+        return f"; {n} release note{'s' if n > 1 else ''}"
+    return ""
 
 
 def drift_progress(r: Result) -> str:
@@ -858,6 +1111,10 @@ def main(argv: list[str] | None = None) -> int:
                          "(default: on when Docker is available)")
     ap.add_argument("--no-registry-digest", dest="registry_digest", action="store_false",
                     help="in the drift check, don't ask the registry whether a tag changed since it was pulled")
+    ap.add_argument("--release-notes", action=argparse.BooleanOptionalAction, default=True,
+                    help="list the releases between the tag in use and the update (default: on)")
+    ap.add_argument("--release-notes-excerpt", metavar="LINES", type=int, nargs="?", const=3, default=0,
+                    help="also print the first LINES lines of each release note (default when given: 3)")
     ap.add_argument("--color", action=argparse.BooleanOptionalAction, default=None,
                     help="color the status marks (default: on a terminal, unless NO_COLOR is set)")
     args = ap.parse_args(argv)
@@ -908,6 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"no compose file given and none found in the current directory or at {HOME_DEFAULT}")
 
     reg = Registry()
+    gh = GitHub() if args.release_notes else None
     results = []
     drift_skipped = []
     for f in files:
@@ -922,9 +1180,12 @@ def main(argv: list[str] | None = None) -> int:
                     drift_skipped.append(f"No containers found for {f} (project '{proj.project}'), "
                                          "drift check skipped.")
                     proj = None
-        for service, image, constraint in images_from_compose(f):
+        for si in images_from_compose(f):
+            service, image, constraint = si.service, si.image, si.constraint
             r = check(service, image, reg, constraint)
             r.constraint = constraint
+            if gh:
+                add_release_notes(r, si.notes, reg, gh, args.release_notes_excerpt)
             if scanner:
                 add_security(r, scanner)
             if proj:
@@ -936,7 +1197,7 @@ def main(argv: list[str] | None = None) -> int:
             results.append(r)
             if not args.json:
                 where = f" [{constraint}]" if constraint else ""
-                line = progress_line(r) + security_progress(r) + drift_progress(r)
+                line = progress_line(r) + notes_progress(r) + security_progress(r) + drift_progress(r)
                 print(f"  {ERR.mark(mark_kind(r))}{service} ({image}){where}: {line}", file=sys.stderr, flush=True)
         for c in proj.orphans if proj else []:
             results.append(Result(c.service, c.image_ref, "", "orphan",
@@ -947,6 +1208,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(file=sys.stderr)
         print_table(results, args.all, security=bool(scanner))
+        print_release_notes(results)
         if docker:
             print_drift_summary(results, drift_skipped)
 

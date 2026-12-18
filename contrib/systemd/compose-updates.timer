@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily docker-compose update check
+
+[Timer]
+OnCalendar=*-*-* 07:00:00
+# Spread the registry and GitHub requests a little, and catch up on a run
+# missed while the machine was off.
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

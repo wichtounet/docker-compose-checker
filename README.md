@@ -340,11 +340,11 @@ Wildcards can't be combined with an operator.
 
 With `--email`, the checker sends the text report (the table, the
 vulnerability and drift summaries and the release notes, without colors) by
-email when there is something to act on: an update, a known vulnerability,
-drift, a version near its [end of life](#end-of-life), or an image that could
-not be checked. When everything is up to date,
-no email is sent; `--email-always` sends one anyway, which is handy to test the
-setup. The report is still printed as usual.
+email when there is something to act on: an update, drift, or a version near
+its [end of life](#end-of-life). Known vulnerabilities and failed checks don't
+send an email on their own, but they are in the report when one is sent.
+Otherwise no email is sent; `--email-always` sends one anyway, which is handy
+to test the setup. The report is still printed as usual.
 
 Python's standard `smtplib` sends it, so any SMTP server works, such as
 Mailgun's. The settings come from the environment, so the password is never on

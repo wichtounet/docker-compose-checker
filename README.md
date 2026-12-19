@@ -389,7 +389,7 @@ systemd; adjust the paths to where your compose file and this repository are.
    cp /opt/docker-compose-checker/contrib/systemd/compose-updates.env.example /etc/compose-updates.env
    chown root:root /etc/compose-updates.env
    chmod 600 /etc/compose-updates.env
-   nano /etc/compose-updates.env
+   nvim /etc/compose-updates.env
    ```
 
 3. Install the units. With no file given, the service checks
@@ -399,7 +399,7 @@ systemd; adjust the paths to where your compose file and this repository are.
 
    ```sh
    cp /opt/docker-compose-checker/contrib/systemd/compose-updates.{service,timer} /etc/systemd/system/
-   nano /etc/systemd/system/compose-updates.service
+   nvim /etc/systemd/system/compose-updates.service
    systemctl daemon-reload
    ```
 

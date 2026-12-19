@@ -392,8 +392,10 @@ systemd; adjust the paths to where your compose file and this repository are.
    nano /etc/compose-updates.env
    ```
 
-3. Install the units, and set `WorkingDirectory` and the compose file path in
-   `ExecStart` to yours:
+3. Install the units. With no file given, the service checks
+   `~/docker-compose.yml` of the user it runs as (`/root/docker-compose.yml`
+   for root); to check another file, add its path to `ExecStart`, before
+   `--email`:
 
    ```sh
    cp /opt/docker-compose-checker/contrib/systemd/compose-updates.{service,timer} /etc/systemd/system/

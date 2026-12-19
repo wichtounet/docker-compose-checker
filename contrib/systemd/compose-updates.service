@@ -9,10 +9,10 @@ After=network-online.target docker.service
 Type=oneshot
 # SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, EMAIL_FROM, EMAIL_TO (chmod 600)
 EnvironmentFile=/etc/compose-updates.env
-# The directory of your compose file: .env is read from there, and the drift
-# check finds the containers by the project name Docker Compose derives from it.
-WorkingDirectory=/opt/docker
-ExecStart=/usr/bin/python3 /opt/docker-compose-checker/compose_updates.py /opt/docker/docker-compose.yml --email
+# With no file given, the checker uses ~/docker-compose.yml of the user below
+# (/root/docker-compose.yml for root). Add the path before --email to check
+# another file.
+ExecStart=/usr/bin/python3 /opt/docker-compose-checker/compose_updates.py --email
 # 1 = updates, 2 = errors only, 3 = vulnerabilities, 4 = drift, 6 = a version
 # near its end of life: these are reports, and the email carries them. Only a
 # crash or 5 (the email could not be sent) marks the unit failed.

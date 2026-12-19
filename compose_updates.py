@@ -1217,7 +1217,8 @@ def drift_progress(r: Result) -> str:
 # ---------------------------------------------------------------- email
 #
 # With --email, the text report is sent through an SMTP server when there is
-# something to act on (updates, vulnerabilities, drift or errors). The server
+# something to act on: an update or drift. Vulnerabilities and errors alone
+# don't send it, but are in the report when it is sent. The server
 # and the addresses come from environment variables, so the password stays out
 # of the command line and of the repository; under systemd, put them in an
 # EnvironmentFile readable by root only.
@@ -1351,8 +1352,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="color the status marks (default: on a terminal, unless NO_COLOR is set)")
     mail = ap.add_mutually_exclusive_group()
     mail.add_argument("--email", action="store_true",
-                      help="also email the report when there is something to act on (updates, vulnerabilities, "
-                           "drift, errors); the server and addresses are read from SMTP_HOST, SMTP_PORT, "
+                      help="also email the report when there is something to act on (an update or drift); "
+                           "the server and addresses are read from SMTP_HOST, SMTP_PORT, "
                            "SMTP_USER, SMTP_PASSWORD, EMAIL_FROM and EMAIL_TO")
     mail.add_argument("--email-always", action="store_true",
                       help="like --email, but send the report even when everything is up to date")
@@ -1460,7 +1461,7 @@ def main(argv: list[str] | None = None) -> int:
             print_drift_summary(results, drift_skipped)
 
     code = exit_code(results)
-    if smtp_cfg and (code or args.email_always):
+    if smtp_cfg and (args.email_always or actionable(results)):
         host = socket.gethostname()
         report = render_report(results, args.all, bool(scanner), bool(docker), drift_skipped)
         try:
@@ -1471,6 +1472,11 @@ def main(argv: list[str] | None = None) -> int:
             return EMAIL_FAILED
         print(f"Report emailed to {', '.join(smtp_cfg.recipients)}", file=sys.stderr)
     return code
+
+
+def actionable(results: list[Result]) -> bool:
+    """Whether --email sends the report: an update to apply or drift to fix."""
+    return any(r.status == "update" or r.drift for r in results)
 
 
 def exit_code(results: list[Result]) -> int:

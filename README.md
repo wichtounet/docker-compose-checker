@@ -24,7 +24,7 @@ besides Docker.
 ## Usage
 
 ```sh
-python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-eol] [--eol-warning-days DAYS] [--no-color] [--email | --email-always]
+python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-eol] [--eol-warning-days DAYS] [--no-build-base] [--no-color] [--email | --email-always]
 ```
 
 - With no file, it uses the first of `compose.yaml`, `compose.yml`,
@@ -68,6 +68,8 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-securi
   in use, with an alert when it is less than a year away, see
   [End of life](#end-of-life).
   `--no-eol` turns this off, and `--eol-warning-days DAYS` changes the window.
+- Services built from a Dockerfile are checked through the image they build
+  on, see [Built images](#built-images). `--no-build-base` turns this off.
 - `--email` also sends the report by email when there is something to act
   on, and `--email-always` sends it every time, see
   [Email reports](#email-reports).
@@ -187,6 +189,8 @@ missing Docker an error, `--no-drift` turns the check off.
 | runs an older pull of TAG | The tag was pulled again but the container not recreated | `docker compose up -d SERVICE` |
 | the registry has a newer TAG image | The tag was rebuilt upstream since you pulled it (common for `latest` and for patched images) | `docker compose pull SERVICE && docker compose up -d SERVICE` |
 | not in the compose file any more | A container of a service you removed | `docker compose up -d --remove-orphans` |
+| runs an older build | The service was built again but the container not recreated | `docker compose up -d SERVICE` |
+| not built on the registry's current IMAGE | The base image of a [built service](#built-images) was updated upstream, or its `FROM` changed, since the last build | `docker compose build --pull SERVICE && docker compose up -d SERVICE` |
 
 ```
 5 service(s) differ from the compose file:
@@ -208,12 +212,59 @@ doesn't report every service as missing.
 The registry lookup is a `HEAD` request for the tag's manifest, which Docker
 Hub doesn't count against its pull limit. It runs for every image that was
 pulled from a registry, including `latest` ones that the update check skips,
-but not for services marked `ignore`. Images you built or loaded locally have
-nothing to compare with and are left out.
+but not for services marked `ignore`. Images loaded locally have nothing to compare
+with and are left out; for services built from a Dockerfile, the base image is
+compared instead, see [Built images](#built-images).
 
 In `--json` output each result has a `drift` list (empty when the service
 matches) and a `drift_note` for lookups that failed. Containers of removed
 services appear as results with status `orphan`.
+
+## Built images
+
+A service with `build:` runs an image built from a Dockerfile, which has no
+upstream tags of its own. What gets out of date is the image it builds on, so
+the checker reads the Dockerfile from the build context and checks the image
+of its `FROM` line like any other: newer tags, release notes, end of life and
+vulnerabilities, with the service's constraint. In the report it shows as
+`FROM IMAGE`:
+
+```
+↑ xenforo  FROM php:8.4-fpm-alpine  update   8.6-fpm-alpine
+```
+
+```yaml
+services:
+  xenforo:
+    build:
+      context: ./xenforo        # reads ./xenforo/Dockerfile
+      args:
+        PHP_VERSION: "8.4"      # fills in FROM php:${PHP_VERSION}-fpm-alpine
+    x-update-constraint: "8.4.x"
+```
+
+- For a multi-stage Dockerfile, the image is the one the last stage builds
+  on, following `FROM <stage>` back to an image. `ARG` defaults before the
+  first `FROM` are used, overridden by the build's `args` (and by the
+  environment for `args` given without a value). `dockerfile:` and
+  `dockerfile_inline:` are read too.
+- A Dockerfile that can't be read, a remote build context (a Git URL) and
+  `FROM scratch` are reported as errors.
+- With the [drift check](#drift-check), the layers of the local build (the
+  service's `image:`, else the `PROJECT-SERVICE` image Compose names it) are
+  compared with those of the base image on the registry, for the build's
+  platform. When the build doesn't start with them, the tag was republished
+  upstream (an Alpine or PHP patch release, for example) since you built, and
+  the fix is `docker compose build --pull SERVICE && docker compose up -d SERVICE`.
+  This reads the base image's manifest and config from the registry (on
+  Docker Hub, the manifest requests count towards the pull limit) and works
+  whichever builder made the image. `--no-registry-digest` skips it.
+  A container on an older build than the local image is reported too.
+- The vulnerability scan is of the base image, not of what your Dockerfile
+  adds to it.
+- In `--json`, these results have `dockerfile` set to the Dockerfile read.
+- `--no-build-base` turns this off: services with `build:` are then checked
+  by their `image:` as before, if they have one.
 
 ## Release notes
 

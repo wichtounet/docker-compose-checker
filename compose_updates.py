@@ -30,6 +30,11 @@ org.opencontainers.image.source label or by `x-release-notes: <URL>` on the
 service (set GITHUB_TOKEN for a higher API rate limit). --no-release-notes
 turns this off.
 
+For PostgreSQL images, the report gives the end of life of the major version in
+use (from https://endoflife.date), and alerts when it is less than a year away
+(--eol-warning-days), so a constraint doesn't hold the database on a version
+that is about to lose support. --no-eol turns this off.
+
 With --email, the report is also sent by email through an SMTP server (such as
 Mailgun's) when there is something to act on: see "Email reports" in the README.
 
@@ -37,7 +42,8 @@ Usage:
     python compose_updates.py [docker-compose.yml ...] [--json] [--all]
                               [--no-security] [--trivy-container NAME | --no-trivy-container]
                               [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest]
-                              [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-color]
+                              [--no-release-notes] [--release-notes-excerpt [LINES]]
+                              [--no-eol] [--eol-warning-days DAYS] [--no-color]
                               [--email | --email-always]
 
 With no file, it uses a compose file in the current directory, else
@@ -45,7 +51,7 @@ With no file, it uses a compose file in the current directory, else
 
 Exit codes: 0 = everything up to date, 1 = updates available, 2 = errors only,
 3 = known vulnerabilities found, 4 = the running containers differ from the file,
-5 = the email report could not be sent.
+5 = the email report could not be sent, 6 = a version is at or near its end of life.
 Requires PyYAML (pip install pyyaml). The security scan runs Trivy inside the
 running container named "trivy" (a compose service, see the README). With
 --no-trivy-container, it uses Trivy if it is installed, else runs it with
@@ -418,6 +424,7 @@ class Result:
     source: str | None = None              # where the release notes come from (a repository or page URL)
     release_notes: list[Release] = field(default_factory=list)  # releases after `current` up to `newest`
     release_notes_note: str = ""
+    eol: EolInfo | None = None             # end of life of the version in use, for products that have one
 
 
 def check(service: str, image_str: str, reg: Registry, constraint: str | None = None) -> Result:
@@ -1029,6 +1036,176 @@ def compare_link(r: Result, gh: GitHub, owner: str, repo: str, current: Version,
         return f"no release notes on GitHub, changes: {r.source}/compare/{old}...{new}"
     return None
 
+# ---------------------------------------------------------------- end of life
+#
+# Some images are a product with dated support: PostgreSQL supports each major
+# version for five years. For those, the report gives the end of life of the
+# version in use, and alerts when it is within --eol-warning-days (a year by
+# default), so a constraint such as "16.x" doesn't hold an image on a version
+# that is about to lose its security fixes. The dates come from
+# https://endoflife.date; when it can't be reached, PostgreSQL's are worked out
+# from its versioning policy (https://www.postgresql.org/support/versioning/).
+
+ENDOFLIFE_API = "https://endoflife.date/api/{product}.json"
+EOL_WARNING_DAYS = 365
+EOL_ALERT = 6
+
+# Repository (its last path part, on any registry) -> endoflife.date product.
+EOL_PRODUCTS = {
+    "postgres": "postgresql",       # postgres (official), */postgres
+    "postgresql": "postgresql",     # bitnami/postgresql, ghcr.io/cloudnative-pg/postgresql
+    "postgis": "postgresql",        # postgis/postgis:16-3.4
+    "pgvector": "postgresql",       # pgvector/pgvector:pg16
+    "timescaledb": "postgresql",    # timescale/timescaledb:2.17.2-pg16
+    "timescaledb-ha": "postgresql",
+}
+EOL_NAMES = {"postgresql": "PostgreSQL"}
+
+
+@dataclass
+class EolInfo:
+    product: str          # endoflife.date name, e.g. "postgresql"
+    cycle: str            # the version line in use, e.g. "16"
+    eol: str | None       # ISO date, or None when unknown
+    days: int | None      # days left (negative once past), None when unknown
+    latest_cycle: str | None = None  # newest supported line, e.g. "18"
+    estimated: bool = False          # worked out from the policy, endoflife.date was not reachable
+    alert: bool = False              # past, or within the warning window
+    constraint_holds: bool = False   # the update constraint keeps the image on this line
+
+    @property
+    def name(self) -> str:
+        return f"{EOL_NAMES.get(self.product, self.product)} {self.cycle}"
+
+
+def eol_product(image: ImageRef) -> str | None:
+    return EOL_PRODUCTS.get(image.repository.rsplit("/", 1)[-1].lower())
+
+
+def postgres_cycle(tag: str) -> str | None:
+    """The major version in a PostgreSQL image tag: "16.4-alpine" -> "16", "16-3.4" (PostGIS) -> "16",
+    "pg16" or "2.17.2-pg16" -> "16", "9.6.24" -> "9.6" (before 10, the major had two numbers)."""
+    tag = tag.lower()
+    m = re.search(r"(?:^|[^a-z0-9])pg(\d+)(?![\d])", tag) or re.match(r"^pg(\d+)", tag)
+    if m:
+        return m.group(1)
+    m = re.match(r"^v?(\d+)(?:\.(\d+))?", tag)
+    if not m:
+        return None
+    major = int(m.group(1))
+    if major < 10:
+        return f"{major}.{m.group(2)}" if m.group(2) else None
+    return str(major)
+
+
+def postgres_policy_eol(cycle: str) -> str | None:
+    """PostgreSQL's policy: a major is supported for five years, until the minor release of
+    the second Thursday of November. Version N came out in N + 2007 (10 in 2017)."""
+    if "." in cycle:
+        return "2021-11-11" if cycle == "9.6" else None  # 9.6 was the last of the old scheme
+    year = int(cycle) + 2007 + 5
+    first = datetime(year, 11, 1)
+    thursday = 1 + (3 - first.weekday()) % 7
+    return f"{year}-11-{thursday + 7:02d}"
+
+
+class EndOfLife:
+    def __init__(self, warning_days: int = EOL_WARNING_DAYS, today=None) -> None:
+        self.warning_days = warning_days
+        self.today = today or datetime.now().date()
+        self.cache: dict[str, list[dict] | None] = {}
+        self.failed: dict[str, str] = {}
+
+    def cycles(self, product: str) -> list[dict] | None:
+        """The product's version lines from endoflife.date, or None when it can't be reached."""
+        if product not in self.cache:
+            req = urllib.request.Request(ENDOFLIFE_API.format(product=product),
+                                         headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                    data = json.load(resp)
+                if not isinstance(data, list):
+                    raise ValueError("unexpected answer")
+                self.cache[product] = data
+            except (OSError, ValueError) as e:
+                self.cache[product] = None
+                self.failed[product] = str(getattr(e, "reason", None) or e)
+        return self.cache[product]
+
+    def lookup(self, product: str, tag: str) -> EolInfo | None:
+        cycle = postgres_cycle(tag) if product == "postgresql" else None
+        if cycle is None:
+            return None
+        cycles = self.cycles(product)
+        estimated = cycles is None
+        eol = latest = None
+        if cycles is not None:
+            row = next((c for c in cycles if str(c.get("cycle")) == cycle), None)
+            value = row.get("eol") if row else None
+            if isinstance(value, str):
+                eol = value
+            elif value is True:  # ended, no date given
+                eol = "past"
+            supported = [str(c["cycle"]) for c in cycles
+                         if c.get("cycle") is not None and not self._ended(c.get("eol"))]
+            latest = max(supported, key=lambda c: tuple(int(x) for x in re.findall(r"\d+", c)), default=None)
+            if row is None:  # a line endoflife.date doesn't list (yet): fall back on the policy
+                estimated = True
+        if eol is None and estimated and product == "postgresql":
+            eol = postgres_policy_eol(cycle)
+        days = None
+        if eol and eol != "past":
+            days = (datetime.strptime(eol, "%Y-%m-%d").date() - self.today).days
+        info = EolInfo(product, cycle, None if eol == "past" else eol, days, latest, estimated)
+        info.alert = eol == "past" or (days is not None and days <= self.warning_days)
+        return info
+
+    def _ended(self, value) -> bool:
+        if isinstance(value, bool):
+            return value
+        try:
+            return datetime.strptime(str(value), "%Y-%m-%d").date() <= self.today
+        except ValueError:
+            return False
+
+
+def add_eol(r: Result, eol: EndOfLife) -> None:
+    if r.status == "orphan":
+        return
+    image = parse_image(r.image)
+    product = eol_product(image)
+    if not product:
+        return
+    info = eol.lookup(product, r.current)
+    if info is None:
+        return
+    # Does the constraint stop the update check from moving past this line?
+    if r.constraint and r.constraint.strip().lower() != "ignore" and info.latest_cycle != info.cycle:
+        target = postgres_cycle(r.newest) if r.newest else info.cycle
+        info.constraint_holds = target == info.cycle
+    r.eol = info
+
+
+def eol_alert(r: Result) -> bool:
+    return bool(r.eol and r.eol.alert)
+
+
+def eol_text(info: EolInfo) -> str:
+    approx = " (estimated)" if info.estimated else ""
+    if info.days is None and info.eol is None:
+        text = f"{info.name} has reached its end of life"
+    elif info.days is None:
+        text = f"{info.name}: end of life {info.eol}{approx}"
+    elif info.days < 0:
+        text = f"{info.name} reached its end of life on {info.eol}{approx}, {-info.days} days ago"
+    elif info.alert:
+        text = f"{info.name} reaches its end of life on {info.eol}{approx}, in {info.days} days"
+    else:
+        text = f"{info.name} is supported until {info.eol}{approx}"
+    if info.latest_cycle and info.latest_cycle != info.cycle:
+        text += f"; latest major: {info.latest_cycle}"
+    return text
+
 # ---------------------------------------------------------------- output
 #
 # Each image gets a mark so the state can be read at a glance: a green check
@@ -1180,6 +1357,30 @@ def print_release_notes(results: list[Result]) -> None:
             print(f"      ... and {n - MAX_RELEASES_SHOWN} older, see {r.source}/releases")
 
 
+def print_eol_summary(results: list[Result]) -> None:
+    rows = [r for r in results if r.eol]
+    if not rows:
+        return
+    print()
+    alerts = [r for r in rows if r.eol.alert]
+    if alerts:
+        past = any(r.eol.days is None or r.eol.days < 0 for r in alerts)
+        print(OUT.mark("bad" if past else "drift") + f"{len(alerts)} image(s) at or near the end of life of their version:")
+    else:
+        print("End of life:")
+    for r in sorted(rows, key=lambda r: (not r.eol.alert, r.eol.days if r.eol.days is not None else -10**6)):
+        info = r.eol
+        kind = "ok" if not info.alert else ("bad" if info.days is None or info.days < 0 else "drift")
+        line = f"  {OUT.mark(kind)}{r.service}: {eol_text(info)}"
+        if info.alert and info.constraint_holds:
+            line += f"; the constraint '{r.constraint}' keeps it on {info.cycle}"
+        print(line)
+
+
+def eol_progress(r: Result) -> str:
+    return f"; {eol_text(r.eol)}" if r.eol else ""
+
+
 def progress_line(r: Result) -> str:
     if r.status == "update":
         line = f"update available -> {r.newest}"
@@ -1217,8 +1418,9 @@ def drift_progress(r: Result) -> str:
 # ---------------------------------------------------------------- email
 #
 # With --email, the text report is sent through an SMTP server when there is
-# something to act on: an update or drift. Vulnerabilities and errors alone
-# don't send it, but are in the report when it is sent. The server
+# something to act on: an update, drift, or a version near its end of life.
+# Vulnerabilities and errors alone don't send it, but are in the report when it
+# is sent. The server
 # and the addresses come from environment variables, so the password stays out
 # of the command line and of the repository; under systemd, put them in an
 # EnvironmentFile readable by root only.
@@ -1273,6 +1475,7 @@ def render_report(results: list[Result], show_all: bool, security: bool, drift: 
         with contextlib.redirect_stdout(buf):
             print_table(results, show_all, security=security)
             print_release_notes(results)
+            print_eol_summary(results)
             if drift:
                 print_drift_summary(results, drift_skipped)
     finally:
@@ -1286,6 +1489,7 @@ def email_subject(results: list[Result], host: str) -> str:
         (sum(r.status == "update" for r in results), "update", "updates"),
         (sum(is_vulnerable(r) for r in results), "vulnerable image", "vulnerable images"),
         (sum(bool(r.drift) for r in results), "drifted service", "drifted services"),
+        (sum(eol_alert(r) for r in results), "version near end of life", "versions near end of life"),
         (sum(r.status == "error" for r in results), "error", "errors"),
     )
     for n, one, many in counts:
@@ -1350,10 +1554,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="also print the first LINES changes of each release note, without headings or links (default when given: 3)")
     ap.add_argument("--color", action=argparse.BooleanOptionalAction, default=None,
                     help="color the status marks (default: on a terminal, unless NO_COLOR is set)")
+    ap.add_argument("--eol", action=argparse.BooleanOptionalAction, default=True,
+                    help="report the end of life of the PostgreSQL version in use, from endoflife.date (default: on)")
+    ap.add_argument("--eol-warning-days", metavar="DAYS", type=int, default=EOL_WARNING_DAYS,
+                    help=f"alert when a version reaches its end of life within DAYS (default: {EOL_WARNING_DAYS})")
     mail = ap.add_mutually_exclusive_group()
     mail.add_argument("--email", action="store_true",
-                      help="also email the report when there is something to act on (an update or drift); "
-                           "the server and addresses are read from SMTP_HOST, SMTP_PORT, "
+                      help="also email the report when there is something to act on (an update, drift, "
+                           "or a version near its end of life); the server and addresses are read from SMTP_HOST, SMTP_PORT, "
                            "SMTP_USER, SMTP_PASSWORD, EMAIL_FROM and EMAIL_TO")
     mail.add_argument("--email-always", action="store_true",
                       help="like --email, but send the report even when everything is up to date")
@@ -1414,6 +1622,7 @@ def main(argv: list[str] | None = None) -> int:
 
     reg = Registry()
     gh = GitHub() if args.release_notes else None
+    eol = EndOfLife(args.eol_warning_days) if args.eol else None
     results = []
     drift_skipped = []
     for f in files:
@@ -1436,6 +1645,8 @@ def main(argv: list[str] | None = None) -> int:
                 add_release_notes(r, si.notes, reg, gh, args.release_notes_excerpt)
             if scanner:
                 add_security(r, scanner)
+            if eol:
+                add_eol(r, eol)
             if proj:
                 ignored = r.status == "skipped" and r.note == "ignored by constraint"
                 try:
@@ -1445,11 +1656,16 @@ def main(argv: list[str] | None = None) -> int:
             results.append(r)
             if not args.json:
                 where = f" [{constraint}]" if constraint else ""
-                line = progress_line(r) + notes_progress(r) + security_progress(r) + drift_progress(r)
+                line = (progress_line(r) + notes_progress(r) + security_progress(r) + drift_progress(r)
+                        + eol_progress(r))
                 print(f"  {ERR.mark(mark_kind(r))}{service} ({image}){where}: {line}", file=sys.stderr, flush=True)
         for c in proj.orphans if proj else []:
             results.append(Result(c.service, c.image_ref, "", "orphan",
                                   drift=[f"container {c.name} is not in the compose file any more"]))
+
+    for product, reason in (eol.failed.items() if eol else ()):
+        warn(f"could not read the end of life dates of {EOL_NAMES.get(product, product)} from endoflife.date "
+             f"({reason}); they are estimated from its versioning policy")
 
     if args.json:
         print(json.dumps([asdict(r) for r in results], indent=2))
@@ -1457,6 +1673,7 @@ def main(argv: list[str] | None = None) -> int:
         print(file=sys.stderr)
         print_table(results, args.all, security=bool(scanner))
         print_release_notes(results)
+        print_eol_summary(results)
         if docker:
             print_drift_summary(results, drift_skipped)
 
@@ -1475,8 +1692,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def actionable(results: list[Result]) -> bool:
-    """Whether --email sends the report: an update to apply or drift to fix."""
-    return any(r.status == "update" or r.drift for r in results)
+    """Whether --email sends the report: an update to apply, drift to fix, or a version near its end of life."""
+    return any(r.status == "update" or r.drift or eol_alert(r) for r in results)
 
 
 def exit_code(results: list[Result]) -> int:
@@ -1484,6 +1701,8 @@ def exit_code(results: list[Result]) -> int:
         return 3
     if any(r.drift for r in results):
         return 4
+    if any(eol_alert(r) for r in results):
+        return EOL_ALERT
     if any(r.status == "update" for r in results):
         return 1
     if any(r.status == "error" for r in results):

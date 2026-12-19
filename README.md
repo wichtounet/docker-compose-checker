@@ -24,7 +24,7 @@ besides Docker.
 ## Usage
 
 ```sh
-python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-color] [--email | --email-always]
+python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-eol] [--eol-warning-days DAYS] [--no-color] [--email | --email-always]
 ```
 
 - With no file, it uses the first of `compose.yaml`, `compose.yml`,
@@ -63,6 +63,9 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-securi
   [Release notes](#release-notes). `--no-release-notes` turns this off, and
   `--release-notes-excerpt [LINES]` adds the first changes of each note
   (3 by default), without headings, dates or links.
+- PostgreSQL images get the end of life of their major version, with an
+  alert when it is less than a year away, see [End of life](#end-of-life).
+  `--no-eol` turns this off, and `--eol-warning-days DAYS` changes the window.
 - `--email` also sends the report by email when there is something to act
   on, and `--email-always` sends it every time, see
   [Email reports](#email-reports).
@@ -82,8 +85,9 @@ rate limits.
 | 3 | Known vulnerabilities found |
 | 4 | The running containers differ from the compose file |
 | 5 | The email report could not be sent (`--email`) |
+| 6 | A version is at or near its end of life (see [End of life](#end-of-life)) |
 
-When several apply, the first of 3, 4, 1, 2 wins.
+When several apply, the first of 3, 4, 6, 1, 2 wins.
 
 ## Security alerts
 
@@ -272,6 +276,38 @@ In `--json` output each result has `newer` (every newer tag allowed),
 `name`, `url`, `published`, `excerpt`) and a `release_notes_note` when they
 could not be found.
 
+## End of life
+
+PostgreSQL supports each major version for five years. For every PostgreSQL
+image, the report gives the end of life of the major version in use, so a
+constraint such as `x-update-constraint: "16.x"` doesn't keep the database on
+a version that has stopped getting fixes:
+
+```
+! 1 image(s) at or near the end of life of their version:
+  ! db: PostgreSQL 15 reaches its end of life on 2027-11-11, in 327 days; latest major: 18; the constraint '15.x' keeps it on 15
+  ✔ geo: PostgreSQL 17 is supported until 2029-11-08; latest major: 18
+```
+
+- A version whose end of life is less than a year away gets a yellow `!`, one
+  already past it a red `✘`. Either one sets exit code 6 and, with `--email`,
+  sends the report, even when there is nothing else to do. Expect it once a
+  run until you move to a newer major, or set `--eol-warning-days` lower.
+- `--eol-warning-days DAYS` changes the window (365 by default).
+- When the constraint is what keeps the image on that major, the line says so.
+- The dates come from [endoflife.date](https://endoflife.date/postgresql),
+  once a run. When it can't be reached, they are worked out from the
+  [PostgreSQL versioning policy](https://www.postgresql.org/support/versioning/)
+  (the second Thursday of November, five years after the release), marked
+  "estimated", with a warning.
+- The images recognized are `postgres`, `bitnami/postgresql`,
+  `postgis/postgis` (`16-3.4`), `pgvector/pgvector` (`pg16`) and
+  `timescale/timescaledb` (`2.17.2-pg16`), on any registry. The major comes
+  from the tag, so `latest` or `alpine` gets no end of life: pin a version.
+- In `--json`, each result has an `eol` object (`cycle`, `eol`, `days`,
+  `latest_cycle`, `estimated`, `alert`, `constraint_holds`).
+- `--no-eol` turns this off.
+
 ## Version constraints
 
 To stay on a version line, add `x-update-constraint` to the service:
@@ -304,10 +340,11 @@ Wildcards can't be combined with an operator.
 
 With `--email`, the checker sends the text report (the table, the
 vulnerability and drift summaries and the release notes, without colors) by
-email when there is something to act on: an update or drift. Known
-vulnerabilities and failed checks don't send an email on their own, but they
-are in the report when one is sent. Otherwise no email is sent;
-`--email-always` sends one anyway, which is handy to test the setup. The report is still printed as usual.
+email when there is something to act on: an update, drift, or a version near
+its [end of life](#end-of-life). Known vulnerabilities and failed checks don't
+send an email on their own, but they are in the report when one is sent.
+Otherwise no email is sent; `--email-always` sends one anyway, which is handy
+to test the setup. The report is still printed as usual.
 
 Python's standard `smtplib` sends it, so any SMTP server works, such as
 Mailgun's. The settings come from the environment, so the password is never on
@@ -323,7 +360,7 @@ the command line or in the repository:
 
 The connection is always encrypted and the server certificate verified. The
 subject sums up what was found, e.g.
-`[myhost] compose updates: 2 updates, 1 vulnerable image, 1 drifted service`.
+`[myhost] compose updates: 2 updates, 1 vulnerable image, 1 drifted service, 1 version near end of life`.
 If the email can't be sent, the checker prints why and exits with 5.
 
 To try it by hand:

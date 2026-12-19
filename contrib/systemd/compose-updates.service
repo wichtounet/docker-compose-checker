@@ -13,10 +13,10 @@ EnvironmentFile=/etc/compose-updates.env
 # check finds the containers by the project name Docker Compose derives from it.
 WorkingDirectory=/opt/docker
 ExecStart=/usr/bin/python3 /opt/docker-compose-checker/compose_updates.py /opt/docker/docker-compose.yml --email
-# 1 = updates, 2 = errors only, 3 = vulnerabilities, 4 = drift: these are
-# reports, and the email carries them. Only a crash or 5 (the email could not
-# be sent) marks the unit failed.
-SuccessExitStatus=1 2 3 4
+# 1 = updates, 2 = errors only, 3 = vulnerabilities, 4 = drift, 6 = a version
+# near its end of life: these are reports, and the email carries them. Only a
+# crash or 5 (the email could not be sent) marks the unit failed.
+SuccessExitStatus=1 2 3 4 6
 # Root (or the docker group, which is root-equivalent) is needed for the drift
 # check and for docker exec into the trivy container.
 User=root

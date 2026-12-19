@@ -389,15 +389,17 @@ systemd; adjust the paths to where your compose file and this repository are.
    cp /opt/docker-compose-checker/contrib/systemd/compose-updates.env.example /etc/compose-updates.env
    chown root:root /etc/compose-updates.env
    chmod 600 /etc/compose-updates.env
-   nano /etc/compose-updates.env
+   nvim /etc/compose-updates.env
    ```
 
-3. Install the units, and set `WorkingDirectory` and the compose file path in
-   `ExecStart` to yours:
+3. Install the units. With no file given, the service checks
+   `~/docker-compose.yml` of the user it runs as (`/root/docker-compose.yml`
+   for root); to check another file, add its path to `ExecStart`, before
+   `--email`:
 
    ```sh
    cp /opt/docker-compose-checker/contrib/systemd/compose-updates.{service,timer} /etc/systemd/system/
-   nano /etc/systemd/system/compose-updates.service
+   nvim /etc/systemd/system/compose-updates.service
    systemctl daemon-reload
    ```
 

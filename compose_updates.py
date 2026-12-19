@@ -14,6 +14,11 @@ To stay on a version line, add a constraint to the service in the compose file:
 
 A label `update-checker.constraint: "1.x"` works too, if you prefer labels.
 
+For a service built from a Dockerfile (`build:`), the image checked is the one
+in the FROM line of its last stage, with ARG defaults and the build's args
+filled in, and the drift check tells when the local build is not on the
+registry's current image of that tag. --no-build-base turns this off.
+
 Each image is also scanned for known vulnerabilities with Trivy
 (https://trivy.dev), and the suggested update is scanned too, so you can see
 whether upgrading fixes them. --no-security turns this off.
@@ -44,8 +49,8 @@ Usage:
                               [--no-security] [--trivy-container NAME | --no-trivy-container]
                               [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest]
                               [--no-release-notes] [--release-notes-excerpt [LINES]]
-                              [--no-eol] [--eol-warning-days DAYS] [--no-color]
-                              [--email | --email-always]
+                              [--no-eol] [--eol-warning-days DAYS] [--no-build-base]
+                              [--no-color] [--email | --email-always]
 
 With no file, it uses a compose file in the current directory, else
 ~/docker-compose.yml.
@@ -168,16 +173,163 @@ class ServiceImage:
     image: str
     constraint: str | None = None
     notes: str | None = None  # release notes override
+    dockerfile: str | None = None   # for a service with `build:`, the Dockerfile `image` comes from
+    built_image: str | None = None  # and the `image:` its build is tagged with, if any
+    error: str | None = None        # why the base image of a build could not be found
 
 
-def images_from_compose(path: Path) -> list[ServiceImage]:
+def images_from_compose(path: Path, build_base: bool = True) -> list[ServiceImage]:
+    """The image of each service; for a service built from a Dockerfile, the image it builds on."""
     data = yaml.safe_load(path.read_text()) or {}
     env = load_env(path)
     out = []
     for name, svc in (data.get("services") or {}).items():
-        if isinstance(svc, dict) and isinstance(svc.get("image"), str):
-            out.append(ServiceImage(name, interpolate(svc["image"], env), service_constraint(svc), service_notes(svc)))
+        if not isinstance(svc, dict):
+            continue
+        image = interpolate(svc["image"], env) if isinstance(svc.get("image"), str) else None
+        if build_base and svc.get("build") is not None:
+            si = ServiceImage(name, "", service_constraint(svc), service_notes(svc), built_image=image)
+            try:
+                si.image, si.dockerfile = build_base_image(path, svc["build"], env)
+            except BuildError as e:
+                si.error, si.dockerfile = str(e), e.dockerfile
+            out.append(si)
+        elif image:
+            out.append(ServiceImage(name, image, service_constraint(svc), service_notes(svc)))
     return out
+
+# ---------------------------------------------------------------- base images of builds
+#
+# A service with `build:` runs an image built from a Dockerfile, which has no
+# upstream tags of its own. What can go out of date is the image it builds on:
+# the `FROM` of the Dockerfile's last stage, followed through the names of
+# earlier stages, with `ARG` defaults and the build's `args` filled in. That
+# base image gets the same checks as any other: newer tags, end of life and
+# vulnerabilities, and the drift check tells when the registry has a newer
+# image under its tag than the one the local build is based on.
+
+
+class BuildError(Exception):
+    def __init__(self, message: str, dockerfile: str | None = None) -> None:
+        super().__init__(message)
+        self.dockerfile = dockerfile
+
+
+_ARG_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def dockerfile_instructions(text: str) -> list[tuple[str, str]]:
+    """(INSTRUCTION, arguments) of a Dockerfile, with comments and line continuations handled.
+
+    Only what comes before the arguments matters here, so heredocs are not parsed:
+    their lines don't start with FROM or ARG in practice."""
+    out: list[tuple[str, str]] = []
+    escape = "\\"
+    lines = text.splitlines()
+    m = re.match(r"\s*#\s*escape\s*=\s*(\S)", lines[0]) if lines else None
+    if m:
+        escape = m.group(1)
+    current = ""
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue  # comments, also inside continued instructions
+        if stripped.endswith(escape):
+            current += stripped[:-1] + " "
+            continue
+        current += stripped
+        if current.strip():
+            parts = current.strip().split(None, 1)
+            out.append((parts[0].upper(), parts[1] if len(parts) > 1 else ""))
+        current = ""
+    if current.strip():
+        parts = current.strip().split(None, 1)
+        out.append((parts[0].upper(), parts[1] if len(parts) > 1 else ""))
+    return out
+
+
+def expand_args(value: str, args: dict[str, str | None], where: str) -> str:
+    def repl(m: re.Match) -> str:
+        name = m.group(1) or m.group(4)
+        op, word = m.group(2), m.group(3) or ""
+        val = args.get(name)
+        if op == ":-":
+            return val or word
+        if op == "-":
+            return word if val is None else val
+        if op == ":+":
+            return word if val else ""
+        if op == "+":
+            return "" if val is None else word
+        if val is None:
+            raise BuildError(f"{where} uses ${name}, which has no value")
+        return val
+    return _ARG_REF.sub(repl, value)
+
+
+def base_from_dockerfile(text: str, build_args: dict[str, str | None], where: str = "FROM") -> str | None:
+    """The image the last stage of a Dockerfile builds on, or None for `FROM scratch`."""
+    args: dict[str, str | None] = {}  # global ARGs, declared before the first FROM
+    stages: dict[str, str | None] = {}  # stage name -> its base image
+    base: str | None = None
+    seen_from = False
+    for instr, rest in dockerfile_instructions(text):
+        if instr == "ARG" and not seen_from:
+            for decl in rest.split():
+                key, _, default = decl.partition("=")
+                default = default.strip("\"'") if "=" in decl else None
+                args[key] = build_args[key] if build_args.get(key) is not None else default
+        elif instr == "FROM":
+            seen_from = True
+            words = [w for w in rest.split() if not w.startswith("--")]  # --platform=...
+            if not words:
+                raise BuildError(f"{where}: FROM without an image")
+            ref = expand_args(words[0], args, where)
+            if ref.lower() in stages:  # FROM an earlier stage: its base
+                base = stages[ref.lower()]
+            else:
+                base = None if ref.lower() == "scratch" else ref
+            if len(words) >= 3 and words[1].upper() == "AS":
+                stages[words[2].lower()] = base
+    if not seen_from:
+        raise BuildError(f"{where} has no FROM")
+    return base
+
+
+def build_base_image(compose_path: Path, build, env: dict[str, str]) -> tuple[str, str]:
+    """(base image, Dockerfile) of a service's `build:` section."""
+    spec = {"context": build} if isinstance(build, str) else dict(build or {})
+    context = interpolate(str(spec.get("context") or "."), env)
+    if re.match(r"^(https?://|git@|github\.com/)|\.git(#|$)", context):
+        raise BuildError(f"the build context {context} is remote, its Dockerfile can't be read", context)
+    root = (compose_path.parent / context).resolve()
+    args: dict[str, str | None] = {}
+    raw = spec.get("args") or {}
+    items = raw.items() if isinstance(raw, dict) else (
+        (a.split("=", 1) + [None])[:2] if "=" in a else (a, None) for a in map(str, raw))
+    for key, val in items:
+        # `args: [KEY]` or `KEY:` with no value takes it from the environment, like Compose.
+        args[str(key)] = interpolate(str(val), env) if val is not None else env.get(str(key))
+    if isinstance(spec.get("dockerfile_inline"), str):
+        where = "the inline Dockerfile"
+        text = interpolate(spec["dockerfile_inline"], env)
+    else:
+        dockerfile = root / interpolate(str(spec.get("dockerfile") or "Dockerfile"), env)
+        where = str(dockerfile)
+        try:
+            text = dockerfile.read_text()
+        except OSError as e:
+            raise BuildError(f"could not read {dockerfile}: {e.strerror or e}", where) from None
+    try:
+        base = base_from_dockerfile(text, args, where)
+    except BuildError as e:
+        e.dockerfile = where
+        raise
+    if base is None:
+        raise BuildError(f"{where} builds FROM scratch, there is no base image to check", where)
+    if "$" in base:
+        raise BuildError(f"{where}: could not resolve the base image {base}", where)
+    return base, where
 
 # ---------------------------------------------------------------- image refs
 
@@ -246,6 +398,7 @@ MANIFEST_TYPES = ", ".join((
 class Registry:
     def __init__(self) -> None:
         self.tokens: dict[tuple[str, str], str] = {}
+        self._layers: dict[tuple, list[str]] = {}
 
     def _request(self, url: str, headers: dict[str, str], method: str = "GET"):
         headers = dict(headers)
@@ -306,26 +459,49 @@ class Registry:
         with self._get(image, url, {"Accept": accept} if accept else None) as resp:
             return json.load(resp)
 
-    def labels(self, image: ImageRef) -> dict[str, str]:
-        """Labels and annotations of the image's tag, read from its manifest and config (no layers pulled).
+    def _config(self, image: ImageRef, platform: tuple[str, str, str] = ("linux", "amd64", ""),
+                strict: bool = False) -> tuple[dict, dict]:
+        """(annotations, config) of the image's tag, read from its manifest and config (no layers pulled).
 
-        For a multi-platform image, linux/amd64 is read, else the first real platform."""
+        For a multi-platform image, the platform (os, architecture, variant) is read; unless
+        strict, another real platform is read when the image doesn't have it."""
         found: dict[str, str] = {}
         manifest = self._json(image, f"manifests/{image.tag}", MANIFEST_TYPES)
         found.update(manifest.get("annotations") or {})
         if "manifests" in manifest:  # an index: pick one platform
             entries = [m for m in manifest["manifests"]
                        if (m.get("platform") or {}).get("os") not in (None, "unknown")]
-            if not entries:
-                return found
-            entries.sort(key=lambda m: (m["platform"].get("os"), m["platform"].get("architecture")) != ("linux", "amd64"))
+
+            def distance(m: dict) -> tuple[bool, bool]:
+                p = m["platform"]
+                return ((p.get("os"), p.get("architecture")) != platform[:2],
+                        bool(platform[2]) and p.get("variant", "") != platform[2])
+            entries.sort(key=distance)
+            if not entries or (strict and distance(entries[0])[0]):
+                if strict:
+                    raise RuntimeError(f"{image.original} has no {'/'.join(x for x in platform if x)} image")
+                return found, {}
             manifest = self._json(image, f"manifests/{entries[0]['digest']}", MANIFEST_TYPES)
             found.update(manifest.get("annotations") or {})
         digest = (manifest.get("config") or {}).get("digest")
-        if digest:
-            config = self._json(image, f"blobs/{digest}")
-            found.update((config.get("config") or {}).get("Labels") or {})
+        return found, (self._json(image, f"blobs/{digest}") if digest else {})
+
+    def labels(self, image: ImageRef) -> dict[str, str]:
+        """Labels and annotations of the image's tag; for a multi-platform image, of linux/amd64 if it has it."""
+        found, config = self._config(image)
+        found.update((config.get("config") or {}).get("Labels") or {})
         return found
+
+    def layers(self, image: ImageRef, platform: tuple[str, str, str]) -> list[str]:
+        """The layers (diff IDs, as `docker image inspect` lists them) of the tag, for that platform."""
+        key = (image.api_host, image.repository, image.tag, platform)
+        if key not in self._layers:
+            _, config = self._config(image, platform, strict=True)
+            layers = (config.get("rootfs") or {}).get("diff_ids")
+            if not layers:
+                raise RuntimeError(f"no layers listed in the config of {image.original}")
+            self._layers[key] = layers
+        return self._layers[key]
 
     def list_tags(self, image: ImageRef) -> list[str]:
         base = f"https://{image.api_host}"
@@ -427,6 +603,7 @@ class Result:
     release_notes: list[Release] = field(default_factory=list)  # releases after `current` up to `newest`
     release_notes_note: str = ""
     eol: EolInfo | None = None             # end of life of the version in use, for products that have one
+    dockerfile: str | None = None          # set when `image` is the base image of the service's build
 
 
 def check(service: str, image_str: str, reg: Registry, constraint: str | None = None) -> Result:
@@ -763,8 +940,50 @@ def add_drift(r: Result, proj: ProjectDrift, docker: Docker, reg: Registry, chec
         r.drift.append(f"the registry has a newer {want.tag} image than the one pulled")
 
 
+def built_image_names(project: str, service: str, image: str | None) -> list[str]:
+    """The names Compose gives the image it builds for a service: its `image:`, else project-service."""
+    return [image] if image else [f"{project}-{service}", f"{project}_{service}"]  # Compose v2, v1
+
+
+def add_build_drift(r: Result, built_image: str | None, proj: ProjectDrift, docker: Docker, reg: Registry,
+                    check_registry: bool) -> None:
+    """Compare the containers of a service built from a Dockerfile with its latest build and base image.
+
+    The build is on the registry's current base image when its layers start with the base's
+    layers, which holds whichever builder made it."""
+    mine = [c for c in proj.containers if c.service == r.service]
+    if not mine:
+        r.drift.append("no container, the service was never started")
+        return
+    build = next(filter(None, (docker.image(n) for n in built_image_names(proj.project, r.service, built_image))), None)
+    for c in mine:
+        who = f"{c.name}: " if len(mine) > 1 else ""
+        if not c.running:
+            r.drift.append(f"{who}container is {c.status}")
+        if build and c.image_id and c.image_id != build.get("Id"):
+            r.drift.append(f"{who}runs an older build, recreate it")
+    base = parse_image(r.image)
+    if not check_registry or base.digest:  # a base pinned by digest can't change
+        return
+    if not build:  # check the build the container runs
+        build = next(filter(None, (docker.image(c.image_id) for c in mine if c.image_id)), None)
+    if not build:
+        return
+    platform = (build.get("Os") or "linux", build.get("Architecture") or "amd64", build.get("Variant") or "")
+    try:
+        base_layers = reg.layers(base, platform)
+    except Exception as e:  # noqa: BLE001
+        r.drift_note = f"registry check of the base image failed: {e}"
+        return
+    layers = (build.get("RootFS") or {}).get("Layers") or []
+    if layers[:len(base_layers)] != base_layers:
+        r.drift.append(f"not built on the registry's current {r.image}, rebuild it")
+
+
 def drift_fix(r: Result) -> str:
     """The command that brings the service back in line."""
+    if any(d.endswith(", rebuild it") for d in r.drift):
+        return f"docker compose build --pull {r.service} && docker compose up -d {r.service}"
     if any("registry has a newer" in d for d in r.drift):
         return f"docker compose pull {r.service} && docker compose up -d {r.service}"
     return f"docker compose up -d {r.service}"
@@ -1324,10 +1543,15 @@ def print_table(results: list[Result], show_all: bool, security: bool = False) -
         rows.sort(key=lambda r: tuple(-(r.vulns.counts.get(s, 0) if r.vulns else 0) for s in SEVERITIES))
     data = []
     for r in rows:
-        name = parse_image(r.image)
-        img = f"{name.repository.removeprefix('library/')}:{r.current}"
-        if name.registry != DOCKER_HUB:
-            img = f"{name.registry}/{img}"
+        if r.image:
+            name = parse_image(r.image)
+            img = f"{name.repository.removeprefix('library/')}:{r.current}"
+            if name.registry != DOCKER_HUB:
+                img = f"{name.registry}/{img}"
+        else:
+            img = ""
+        if r.dockerfile:
+            img = f"FROM {img}" if img else "build"
         sm = r.same_major if r.same_major and r.same_major != r.newest else ""
         row = (r.service, img, r.status, r.newest or r.note, sm)
         if security:
@@ -1606,6 +1830,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="list the releases between the tag in use and the update (default: on)")
     ap.add_argument("--release-notes-excerpt", metavar="LINES", type=int, nargs="?", const=3, default=0,
                     help="also print the first LINES changes of each release note, without headings or links (default when given: 3)")
+    ap.add_argument("--build-base", action=argparse.BooleanOptionalAction, default=True,
+                    help="for services built from a Dockerfile, check the image of its FROM line (default: on)")
     ap.add_argument("--color", action=argparse.BooleanOptionalAction, default=None,
                     help="color the status marks (default: on a terminal, unless NO_COLOR is set)")
     ap.add_argument("--eol", action=argparse.BooleanOptionalAction, default=True,
@@ -1691,20 +1917,28 @@ def main(argv: list[str] | None = None) -> int:
                     drift_skipped.append(f"No containers found for {f} (project '{proj.project}'), "
                                          "drift check skipped.")
                     proj = None
-        for si in images_from_compose(f):
+        for si in images_from_compose(f, args.build_base):
             service, image, constraint = si.service, si.image, si.constraint
-            r = check(service, image, reg, constraint)
+            if si.error and (constraint or "").strip().lower() != "ignore":
+                r = Result(service, image, "", "error", note=si.error, dockerfile=si.dockerfile)
+            else:
+                r = check(service, image, reg, constraint)
+                r.dockerfile = si.dockerfile
             r.constraint = constraint
-            if gh:
+            if gh and not si.error:
                 add_release_notes(r, si.notes, reg, gh, args.release_notes_excerpt)
-            if scanner:
+            if scanner and not si.error:
                 add_security(r, scanner)
-            if eol:
+            if eol and not si.error:
                 add_eol(r, eol)
             if proj:
                 ignored = r.status == "skipped" and r.note == "ignored by constraint"
                 try:
-                    add_drift(r, proj, docker, reg, args.registry_digest and not ignored)
+                    if si.dockerfile is None and si.error is None:
+                        add_drift(r, proj, docker, reg, args.registry_digest and not ignored)
+                    else:
+                        add_build_drift(r, si.built_image, proj, docker, reg,
+                                        args.registry_digest and not ignored and not si.error)
                 except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
                     r.drift_note = f"drift check failed: {e}"
             results.append(r)
@@ -1712,7 +1946,8 @@ def main(argv: list[str] | None = None) -> int:
                 where = f" [{constraint}]" if constraint else ""
                 line = (progress_line(r) + notes_progress(r) + security_progress(r) + drift_progress(r)
                         + eol_progress(r))
-                print(f"  {ERR.mark(mark_kind(r))}{service} ({image}){where}: {line}", file=sys.stderr, flush=True)
+                what = f"FROM {image}" if r.dockerfile and image else "build" if r.dockerfile else image
+                print(f"  {ERR.mark(mark_kind(r))}{service} ({what}){where}: {line}", file=sys.stderr, flush=True)
         for c in proj.orphans if proj else []:
             results.append(Result(c.service, c.image_ref, "", "orphan",
                                   drift=[f"container {c.name} is not in the compose file any more"]))

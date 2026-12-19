@@ -63,8 +63,10 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-securi
   [Release notes](#release-notes). `--no-release-notes` turns this off, and
   `--release-notes-excerpt [LINES]` adds the first changes of each note
   (3 by default), without headings, dates or links.
-- PostgreSQL images get the end of life of their major version, with an
-  alert when it is less than a year away, see [End of life](#end-of-life).
+- PostgreSQL and PHP images (and images whose tag names their PHP version,
+  such as `wordpress:php8.5-fpm-alpine`) get the end of life of the version
+  in use, with an alert when it is less than a year away, see
+  [End of life](#end-of-life).
   `--no-eol` turns this off, and `--eol-warning-days DAYS` changes the window.
 - `--email` also sends the report by email when there is something to act
   on, and `--email-always` sends it every time, see
@@ -278,15 +280,19 @@ could not be found.
 
 ## End of life
 
-PostgreSQL supports each major version for five years. For every PostgreSQL
-image, the report gives the end of life of the major version in use, so a
-constraint such as `x-update-constraint: "16.x"` doesn't keep the database on
-a version that has stopped getting fixes:
+PostgreSQL supports each major version for five years, and PHP each branch
+(8.4, 8.5, ...) for four. For every PostgreSQL or PHP image, the report gives
+the end of life of the version in use, so a constraint such as
+`x-update-constraint: "16.x"` doesn't keep an image on a version that has
+stopped getting fixes:
 
 ```
-! 1 image(s) at or near the end of life of their version:
-  ! db: PostgreSQL 15 reaches its end of life on 2027-11-11, in 327 days; latest major: 18; the constraint '15.x' keeps it on 15
-  ✔ geo: PostgreSQL 17 is supported until 2029-11-08; latest major: 18
+! 3 image(s) at or near the end of life of their version:
+  ! php: PHP 8.2 reaches its end of life on 2026-12-31, in 12 days; latest branch: 8.6
+  ! blog: PHP 8.2 reaches its end of life on 2026-12-31, in 12 days; latest branch: 8.6; change 'php8.2' in the tag to move to a newer branch
+  ! db: PostgreSQL 15 reaches its end of life on 2027-11-11, in 327 days; latest major: 19; the constraint '15.x' keeps it on 15
+  ✔ geo: PostgreSQL 17 is supported until 2029-11-08; latest major: 19
+  ✔ wp: PHP 8.5 is supported until 2029-12-31; latest branch: 8.6
 ```
 
 - A version whose end of life is less than a year away gets a yellow `!`, one
@@ -294,18 +300,31 @@ a version that has stopped getting fixes:
   sends the report, even when there is nothing else to do. Expect it once a
   run until you move to a newer major, or set `--eol-warning-days` lower.
 - `--eol-warning-days DAYS` changes the window (365 by default).
-- When the constraint is what keeps the image on that major, the line says so.
-- The dates come from [endoflife.date](https://endoflife.date/postgresql),
-  once a run. When it can't be reached, they are worked out from the
+- When the constraint is what keeps the image on that version, the line says
+  so. When the PHP version comes after the image's own version in the tag,
+  such as `wordpress:6.9-php8.2-fpm`, the update check never changes it, so
+  the line says which part of the tag to edit.
+- The dates come from endoflife.date
+  ([PostgreSQL](https://endoflife.date/postgresql),
+  [PHP](https://endoflife.date/php)), once a run per product. When it can't
+  be reached, they are worked out from each project's policy, marked
+  "estimated", with a warning: the
   [PostgreSQL versioning policy](https://www.postgresql.org/support/versioning/)
-  (the second Thursday of November, five years after the release), marked
-  "estimated", with a warning.
-- The images recognized are `postgres`, `bitnami/postgresql`,
+  (the second Thursday of November, five years after the release) and the
+  [PHP one](https://www.php.net/supported-versions.php) (December 31 of the
+  fourth year after the release, for 8.1 and later).
+- The PostgreSQL images recognized are `postgres`, `bitnami/postgresql`,
   `postgis/postgis` (`16-3.4`), `pgvector/pgvector` (`pg16`) and
-  `timescale/timescaledb` (`2.17.2-pg16`), on any registry. The major comes
-  from the tag, so `latest` or `alpine` gets no end of life: pin a version.
-- In `--json`, each result has an `eol` object (`cycle`, `eol`, `days`,
-  `latest_cycle`, `estimated`, `alert`, `constraint_holds`).
+  `timescale/timescaledb` (`2.17.2-pg16`), on any registry.
+- The PHP images recognized are `php` (`8.5-fpm-alpine`) and
+  `bitnami/php-fpm`, and any image whose tag has `phpX.Y` in it, such as
+  `wordpress:php8.5-fpm-alpine`, `wordpress:cli-php8.5`,
+  `wordpress:6.9-php8.5-apache` or `drupal:11-php8.4-apache`.
+- The version comes from the tag, so `latest`, `alpine` or `php:8-fpm` gets
+  no end of life: pin a version (with its minor for PHP).
+- In `--json`, each result has an `eol` object (`product`, `cycle`, `eol`,
+  `days`, `latest_cycle`, `estimated`, `alert`, `constraint_holds`,
+  `tag_pins`).
 - `--no-eol` turns this off.
 
 ## Version constraints

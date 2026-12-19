@@ -30,10 +30,11 @@ org.opencontainers.image.source label or by `x-release-notes: <URL>` on the
 service (set GITHUB_TOKEN for a higher API rate limit). --no-release-notes
 turns this off.
 
-For PostgreSQL images, the report gives the end of life of the major version in
-use (from https://endoflife.date), and alerts when it is less than a year away
-(--eol-warning-days), so a constraint doesn't hold the database on a version
-that is about to lose support. --no-eol turns this off.
+For PostgreSQL and PHP images (including images whose tag names their PHP
+version, such as wordpress:php8.5-fpm-alpine), the report gives the end of life
+of the version in use (from https://endoflife.date), and alerts when it is less
+than a year away (--eol-warning-days), so a constraint doesn't hold an image on
+a version that is about to lose support. --no-eol turns this off.
 
 With --email, the report is also sent by email through an SMTP server (such as
 Mailgun's) when there is something to act on: see "Email reports" in the README.
@@ -342,7 +343,8 @@ class Registry:
 
 # ---------------------------------------------------------------- versions
 
-_TAG = re.compile(r"^(?P<prefix>[A-Za-z]*?[-_]?)(?P<ver>\d+(?:\.\d+)*)(?P<suffix>.*)$")
+# The prefix is letters, in words joined by - or _ ("v", "alpine-", "cli-php"), and may end with one.
+_TAG = re.compile(r"^(?P<prefix>(?:[A-Za-z]+[-_])*?[A-Za-z]*?[-_]?)(?P<ver>\d+(?:\.\d+)*)(?P<suffix>.*)$")
 
 
 @dataclass(order=True)
@@ -1039,12 +1041,15 @@ def compare_link(r: Result, gh: GitHub, owner: str, repo: str, current: Version,
 # ---------------------------------------------------------------- end of life
 #
 # Some images are a product with dated support: PostgreSQL supports each major
-# version for five years. For those, the report gives the end of life of the
-# version in use, and alerts when it is within --eol-warning-days (a year by
-# default), so a constraint such as "16.x" doesn't hold an image on a version
-# that is about to lose its security fixes. The dates come from
-# https://endoflife.date; when it can't be reached, PostgreSQL's are worked out
-# from its versioning policy (https://www.postgresql.org/support/versioning/).
+# version for five years, PHP each branch (8.4, 8.5, ...) for four. For those,
+# the report gives the end of life of the version in use, and alerts when it is
+# within --eol-warning-days (a year by default), so a constraint such as "16.x"
+# doesn't hold an image on a version that is about to lose its security fixes.
+# PHP is also found in the tags of images built on it, such as
+# wordpress:6.9-php8.5-fpm or drupal:11-php8.4-apache. The dates come from
+# https://endoflife.date; when it can't be reached, they are worked out from
+# each project's policy (https://www.postgresql.org/support/versioning/,
+# https://www.php.net/supported-versions.php).
 
 ENDOFLIFE_API = "https://endoflife.date/api/{product}.json"
 EOL_WARNING_DAYS = 365
@@ -1058,8 +1063,13 @@ EOL_PRODUCTS = {
     "pgvector": "postgresql",       # pgvector/pgvector:pg16
     "timescaledb": "postgresql",    # timescale/timescaledb:2.17.2-pg16
     "timescaledb-ha": "postgresql",
+    "php": "php",                   # php (official): 8.5-fpm-alpine
+    "php-fpm": "php",               # bitnami/php-fpm
 }
-EOL_NAMES = {"postgresql": "PostgreSQL"}
+EOL_NAMES = {"postgresql": "PostgreSQL", "php": "PHP"}
+EOL_LINE_WORDS = {"postgresql": "major", "php": "branch"}  # what a version line is called
+# "php8.5" in the tag of an image built on PHP: wordpress:php8.5-fpm, wordpress:cli-php8.5, 6.9-php8.5-apache
+_PHP_IN_TAG = re.compile(r"(?:^|[^a-z0-9])php-?(\d+)\.(\d+)(?![\d])")
 
 
 @dataclass
@@ -1072,6 +1082,7 @@ class EolInfo:
     estimated: bool = False          # worked out from the policy, endoflife.date was not reachable
     alert: bool = False              # past, or within the warning window
     constraint_holds: bool = False   # the update constraint keeps the image on this line
+    tag_pins: str | None = None      # the part of the tag that fixes the line, which the update check doesn't move
 
     @property
     def name(self) -> str:
@@ -1079,7 +1090,29 @@ class EolInfo:
 
 
 def eol_product(image: ImageRef) -> str | None:
-    return EOL_PRODUCTS.get(image.repository.rsplit("/", 1)[-1].lower())
+    product = EOL_PRODUCTS.get(image.repository.rsplit("/", 1)[-1].lower())
+    if product is None and _PHP_IN_TAG.search(image.tag.lower()):
+        product = "php"
+    return product
+
+
+def php_cycle(tag: str, php_image: bool) -> str | None:
+    """The PHP branch in a tag: "php8.5-fpm-alpine" or "6.9-php8.5-apache" -> "8.5", and for
+    the php image itself also "8.5.1-fpm" -> "8.5". "8-fpm" names no branch."""
+    tag = tag.lower()
+    m = _PHP_IN_TAG.search(tag)
+    if m is None and php_image:
+        m = re.match(r"^v?(\d+)\.(\d+)(?![\d])", tag)
+    return f"{m.group(1)}.{m.group(2)}" if m else None
+
+
+def eol_cycle(product: str, image: ImageRef, tag: str) -> str | None:
+    """The version line of `product` that an image tag is on, or None when the tag doesn't say."""
+    if product == "postgresql":
+        return postgres_cycle(tag)
+    if product == "php":
+        return php_cycle(tag, EOL_PRODUCTS.get(image.repository.rsplit("/", 1)[-1].lower()) == "php")
+    return None
 
 
 def postgres_cycle(tag: str) -> str | None:
@@ -1109,6 +1142,18 @@ def postgres_policy_eol(cycle: str) -> str | None:
     return f"{year}-11-{thursday + 7:02d}"
 
 
+def php_policy_eol(cycle: str) -> str | None:
+    """PHP's policy: since 8.1, a branch gets security fixes until the end of the fourth year
+    after its release, and 8.N came out in late 2020 + N (8.5 in 2025, so until 2029-12-31)."""
+    major, minor = (int(x) for x in cycle.split("."))
+    if major == 8 and minor >= 1:
+        return f"{2024 + minor}-12-31"
+    return {"8.0": "2023-11-26", "7.4": "2022-11-28"}.get(cycle)
+
+
+EOL_POLICIES = {"postgresql": postgres_policy_eol, "php": php_policy_eol}
+
+
 class EndOfLife:
     def __init__(self, warning_days: int = EOL_WARNING_DAYS, today=None) -> None:
         self.warning_days = warning_days
@@ -1132,10 +1177,7 @@ class EndOfLife:
                 self.failed[product] = str(getattr(e, "reason", None) or e)
         return self.cache[product]
 
-    def lookup(self, product: str, tag: str) -> EolInfo | None:
-        cycle = postgres_cycle(tag) if product == "postgresql" else None
-        if cycle is None:
-            return None
+    def lookup(self, product: str, cycle: str) -> EolInfo:
         cycles = self.cycles(product)
         estimated = cycles is None
         eol = latest = None
@@ -1151,8 +1193,8 @@ class EndOfLife:
             latest = max(supported, key=lambda c: tuple(int(x) for x in re.findall(r"\d+", c)), default=None)
             if row is None:  # a line endoflife.date doesn't list (yet): fall back on the policy
                 estimated = True
-        if eol is None and estimated and product == "postgresql":
-            eol = postgres_policy_eol(cycle)
+        if eol is None and estimated and product in EOL_POLICIES:
+            eol = EOL_POLICIES[product](cycle)
         days = None
         if eol and eol != "past":
             days = (datetime.strptime(eol, "%Y-%m-%d").date() - self.today).days
@@ -1176,12 +1218,22 @@ def add_eol(r: Result, eol: EndOfLife) -> None:
     product = eol_product(image)
     if not product:
         return
-    info = eol.lookup(product, r.current)
-    if info is None:
+    cycle = eol_cycle(product, image, r.current)
+    if cycle is None:
+        return
+    info = eol.lookup(product, cycle)
+    # PHP after the image's own version (wordpress:6.9-php8.2-fpm): updates keep that part as is.
+    v = parse_version(r.current)
+    if product == "php" and eol_cycle(product, image, image.tag) and not (
+            EOL_PRODUCTS.get(image.repository.rsplit("/", 1)[-1].lower()) == "php"
+            or (v and v.prefix.lower().rstrip("-_").endswith("php"))):
+        m = _PHP_IN_TAG.search(r.current.lower())
+        info.tag_pins = m.group(0).lstrip("-_.@")
+        r.eol = info
         return
     # Does the constraint stop the update check from moving past this line?
     if r.constraint and r.constraint.strip().lower() != "ignore" and info.latest_cycle != info.cycle:
-        target = postgres_cycle(r.newest) if r.newest else info.cycle
+        target = eol_cycle(product, image, r.newest) if r.newest else info.cycle
         info.constraint_holds = target == info.cycle
     r.eol = info
 
@@ -1203,7 +1255,7 @@ def eol_text(info: EolInfo) -> str:
     else:
         text = f"{info.name} is supported until {info.eol}{approx}"
     if info.latest_cycle and info.latest_cycle != info.cycle:
-        text += f"; latest major: {info.latest_cycle}"
+        text += f"; latest {EOL_LINE_WORDS.get(info.product, 'version')}: {info.latest_cycle}"
     return text
 
 # ---------------------------------------------------------------- output
@@ -1374,6 +1426,8 @@ def print_eol_summary(results: list[Result]) -> None:
         line = f"  {OUT.mark(kind)}{r.service}: {eol_text(info)}"
         if info.alert and info.constraint_holds:
             line += f"; the constraint '{r.constraint}' keeps it on {info.cycle}"
+        elif info.alert and info.tag_pins:
+            line += f"; change '{info.tag_pins}' in the tag to move to a newer {EOL_LINE_WORDS.get(info.product, 'version')}"
         print(line)
 
 
@@ -1555,7 +1609,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--color", action=argparse.BooleanOptionalAction, default=None,
                     help="color the status marks (default: on a terminal, unless NO_COLOR is set)")
     ap.add_argument("--eol", action=argparse.BooleanOptionalAction, default=True,
-                    help="report the end of life of the PostgreSQL version in use, from endoflife.date (default: on)")
+                    help="report the end of life of the PostgreSQL or PHP version in use, from endoflife.date (default: on)")
     ap.add_argument("--eol-warning-days", metavar="DAYS", type=int, default=EOL_WARNING_DAYS,
                     help=f"alert when a version reaches its end of life within DAYS (default: {EOL_WARNING_DAYS})")
     mail = ap.add_mutually_exclusive_group()

@@ -50,7 +50,7 @@ Usage:
                               [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest]
                               [--no-release-notes] [--release-notes-excerpt [LINES]]
                               [--no-eol] [--eol-warning-days DAYS] [--no-build-base]
-                              [--no-color] [--email | --email-always]
+                              [--no-color] [--email | --email-always] [--hostname NAME]
 
 With no file, it uses a compose file in the current directory, else
 ~/docker-compose.yml.
@@ -1845,6 +1845,8 @@ def main(argv: list[str] | None = None) -> int:
                            "SMTP_USER, SMTP_PASSWORD, EMAIL_FROM and EMAIL_TO")
     mail.add_argument("--email-always", action="store_true",
                       help="like --email, but send the report even when everything is up to date")
+    ap.add_argument("--hostname", metavar="NAME",
+                    help="name of this machine in the email report (default: the system's hostname)")
     args = ap.parse_args(argv)
     smtp_cfg = None
     if args.email or args.email_always:
@@ -1968,7 +1970,7 @@ def main(argv: list[str] | None = None) -> int:
 
     code = exit_code(results)
     if smtp_cfg and (args.email_always or actionable(results)):
-        host = socket.gethostname()
+        host = args.hostname or socket.gethostname()
         report = render_report(results, args.all, bool(scanner), bool(docker), drift_skipped)
         try:
             send_email(smtp_cfg, email_subject(results, host), email_body(report, files, host))

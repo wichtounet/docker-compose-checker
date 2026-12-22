@@ -24,7 +24,7 @@ besides Docker.
 ## Usage
 
 ```sh
-python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-eol] [--eol-warning-days DAYS] [--no-build-base] [--no-color] [--email | --email-always]
+python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-security] [--trivy-container NAME | --no-trivy-container] [--severity HIGH,CRITICAL] [--no-drift] [--no-registry-digest] [--no-release-notes] [--release-notes-excerpt [LINES]] [--no-eol] [--eol-warning-days DAYS] [--no-build-base] [--no-color] [--email | --email-always] [--hostname NAME]
 ```
 
 - With no file, it uses the first of `compose.yaml`, `compose.yml`,
@@ -72,7 +72,8 @@ python compose_updates.py [docker-compose.yml ...] [--all] [--json] [--no-securi
   on, see [Built images](#built-images). `--no-build-base` turns this off.
 - `--email` also sends the report by email when there is something to act
   on, and `--email-always` sends it every time, see
-  [Email reports](#email-reports).
+  [Email reports](#email-reports). `--hostname NAME` sets the machine's name
+  in that email.
 
 `${VAR}` references in image names are resolved from a `.env` file next to
 the compose file and from the environment. Credentials from
@@ -431,6 +432,9 @@ the command line or in the repository:
 The connection is always encrypted and the server certificate verified. The
 subject sums up what was found, e.g.
 `[myhost] compose updates: 2 updates, 1 vulnerable image, 1 drifted service, 1 version near end of life`.
+The name in brackets, also given at the top of the report, is the system's
+hostname; `--hostname NAME` replaces it, for a machine whose hostname isn't
+set properly.
 If the email can't be sent, the checker prints why and exits with 5.
 
 To try it by hand:
